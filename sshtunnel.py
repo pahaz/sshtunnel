@@ -669,6 +669,12 @@ class SSHTunnelForwarder(object):
             :class:`logging.StreamHandler` handler and
             :const:`DEFAULT_LOGLEVEL` level
 
+            A logger passed here is used as is: no handler is added to it.
+            Without it, the ``sshtunnel.SSHTunnelForwarder`` logger is used
+            and a console handler is added only if it has no handler yet;
+            see the "Logging" section of the documentation for how to
+            silence or redirect the output.
+
             .. versionadded:: 0.0.3
 
         mute_exceptions (boolean):

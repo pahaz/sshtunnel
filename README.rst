@@ -213,6 +213,43 @@ time.
                 ssh.exec_command(...)
 
 
+Logging
+=======
+
+``sshtunnel`` logs through the standard ``logging`` module. Unless a
+``logger`` argument is passed, it uses the ``sshtunnel.SSHTunnelForwarder``
+logger and, if that logger has no handler yet, attaches a
+``logging.StreamHandler`` (writing to ``stderr``) at ``ERROR`` level. The
+same handler is also attached to the ``paramiko.transport`` logger if it has
+none. Messages still propagate to the parent loggers, so an application with its
+own logging configuration may see sshtunnel errors twice: once in its own logs
+and once on the console.
+
+Changing the level of the ``sshtunnel`` loggers does not remove that console
+handler. To send all output through the application's logging configuration
+instead, use one of the following:
+
+.. code-block:: python
+
+    import logging
+    import sshtunnel
+
+    # Option 1: pass your own logger; it is used as is, no handler is added
+    logger = logging.getLogger('myapp.sshtunnel')
+    server = sshtunnel.SSHTunnelForwarder(..., logger=logger)
+
+    # Option 2: give the default logger a handler before creating any tunnel,
+    # so sshtunnel does not add its console handler
+    logging.getLogger('sshtunnel.SSHTunnelForwarder').addHandler(
+        logging.NullHandler()
+    )
+
+With either option, the messages go to the handlers configured for the parent
+loggers (for example with ``logging.basicConfig()``), filtered by their
+levels. Add a ``logging.NullHandler`` and set ``propagate = False`` on the
+logger to drop them completely.
+
+
 CLI usage
 =========
 

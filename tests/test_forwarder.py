@@ -1699,6 +1699,51 @@ class AuxiliaryTest(unittest.TestCase):
             warnings.simplefilter('error', SyntaxWarning)
             compile(source, 'sshtunnel.py', 'exec')
 
+    def test_create_logger_keeps_existing_handler(self):
+        """
+        A logger that already has a handler (e.g. a NullHandler) does not get
+        the console handler, as documented in the "Logging" section
+        """
+        logger = logging.getLogger(
+            'sshtunnel.test.{0}'.format(get_random_string())
+        )
+        null_handler = logging.NullHandler()
+        logger.addHandler(null_handler)
+        result = sshtunnel.create_logger(logger=logger,
+                                         capture_warnings=False,
+                                         add_paramiko_handler=False)
+        self.assertIs(result, logger)
+        self.assertEqual(logger.handlers, [null_handler])
+
+    def test_create_logger_adds_console_handler(self):
+        """ A logger without handlers gets a single console handler """
+        logger = logging.getLogger(
+            'sshtunnel.test.{0}'.format(get_random_string())
+        )
+        sshtunnel.create_logger(logger=logger,
+                                capture_warnings=False,
+                                add_paramiko_handler=False)
+        self.assertEqual(len(logger.handlers), 1)
+        self.assertIsInstance(logger.handlers[0], logging.StreamHandler)
+
+    def test_custom_logger_is_used_as_is(self):
+        """ A logger passed to SSHTunnelForwarder does not get any handler """
+        logger = logging.getLogger(
+            'sshtunnel.test.{0}'.format(get_random_string())
+        )
+        server = sshtunnel.SSHTunnelForwarder(
+            ('127.0.0.1', 22),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=('127.0.0.1', 8080),
+            host_pkey_directories=[],
+            allow_agent=False,
+            ssh_config_file=None,
+            logger=logger,
+        )
+        self.assertIs(server.logger, logger)
+        self.assertEqual(logger.handlers, [])
+
     def test_str(self):
         server = open_tunnel(
             'test',
