@@ -309,8 +309,24 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
     logger = None
     info = None
 
+    def _set_nodelay(self):
+        """
+        Disable Nagle's algorithm on a TCP client socket, so small writes
+        (e.g. request/response protocols) are not delayed. UNIX domain
+        sockets do not support this option and are left unchanged.
+        """
+        if self.request.family not in (socket.AF_INET, socket.AF_INET6):
+            return
+        try:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (socket.error, OSError, AttributeError) as e:
+            self.logger.log(
+                TRACE_LEVEL,
+                '{0} could not set TCP_NODELAY: {1}'.format(self.info, e)
+            )
+
     def _redirect(self, chan):
-        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._set_nodelay()
         while chan.active:
             rqst, _, _ = select([self.request, chan], [], [], 5)
             if self.request in rqst:

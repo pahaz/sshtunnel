@@ -1381,6 +1381,80 @@ class SSHClientTest(unittest.TestCase):
         ) as server:
             self.assertEqual(server.local_bind_address, TEST_UNIX_SOCKET)
 
+    def _check_tunnel_nodelay(self, local_bind_address, connect):
+        """
+        Send data through a tunnel and return the TCP_NODELAY value of the
+        client socket on the tunnel side (None for non-TCP sockets)
+        """
+        nodelay = []
+        set_nodelay = sshtunnel._ForwardHandler._set_nodelay
+
+        def spy(handler):
+            set_nodelay(handler)
+            if handler.request.family in (socket.AF_INET, socket.AF_INET6):
+                nodelay.append(handler.request.getsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_NODELAY
+                ))
+            else:
+                nodelay.append(None)
+
+        with mock.patch.object(sshtunnel._ForwardHandler, '_set_nodelay',
+                               spy):
+            with self._test_server(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                remote_bind_address=(self.eaddr, self.eport),
+                local_bind_address=local_bind_address,
+                logger=self.log,
+            ) as server:
+                message = get_random_string(100).encode()
+                s = connect(server)
+                try:
+                    s.sendall(message)
+                    self.assertEqual(s.recv(100), message)
+                finally:
+                    s.close()
+        self.assertEqual(len(nodelay), 1)
+        return nodelay[0]
+
+    def test_tcp_tunnel_sets_nodelay(self):
+        """
+        Test that TCP_NODELAY is set on the client socket of a TCP tunnel
+        """
+        nodelay = self._check_tunnel_nodelay(
+            ('127.0.0.1', 0),
+            lambda server: socket.create_connection(
+                ('127.0.0.1', server.local_bind_port)
+            ),
+        )
+        self.assertTrue(nodelay)
+        self.assertFalse([msg for msg in self.sshtunnel_log_messages['error']
+                          if 'TCP_NODELAY' in msg])
+
+    @unittest.skipIf(os.name != 'posix',
+                     reason="UNIX sockets not supported on this platform")
+    def test_unix_tunnel_works_without_nodelay(self):
+        """
+        Test that a tunnel with a UNIX domain socket local bind still
+        forwards data (TCP_NODELAY does not apply to it)
+        """
+        # not TEST_UNIX_SOCKET, so it can run in parallel with other tests
+        tmp_dir = tempfile.mkdtemp()
+        unix_socket = os.path.join(tmp_dir, 'socket')
+
+        def connect(server):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(unix_socket)
+            return s
+
+        try:
+            self.assertIsNone(
+                self._check_tunnel_nodelay(unix_socket, connect)
+            )
+        finally:
+            shutil.rmtree(tmp_dir)
+
     @unittest.skipIf(sys.version_info < (2, 7),
                      reason="Cannot intercept logging messages in py26")
     def test_tracing_logging(self):
@@ -1516,6 +1590,52 @@ class SSHClientTest(unittest.TestCase):
 
 class AuxiliaryTest(unittest.TestCase):
     """ Set of tests that do not need the mock SSH server or logger """
+
+    @staticmethod
+    def _make_handler(request):
+        # BaseRequestHandler.__init__ would call handle() right away
+        handler = sshtunnel._ForwardHandler.__new__(sshtunnel._ForwardHandler)
+        handler.request = request
+        handler.logger = sshtunnel.create_logger()
+        handler.info = '#test'
+        return handler
+
+    def test_set_nodelay_on_tcp_socket(self):
+        """ Test that `_set_nodelay` enables TCP_NODELAY on a TCP socket """
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.assertFalse(
+                s.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+            )
+            self._make_handler(s)._set_nodelay()
+            self.assertTrue(
+                s.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+            )
+        finally:
+            s.close()
+
+    @unittest.skipIf(not hasattr(socket, 'AF_UNIX'),
+                     reason="UNIX sockets not supported on this platform")
+    def test_set_nodelay_skips_unix_socket(self):
+        """ Test that `_set_nodelay` does not fail on a UNIX domain socket """
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._make_handler(s1)._set_nodelay()
+        finally:
+            s1.close()
+            s2.close()
+        request = mock.Mock(family=socket.AF_UNIX)
+        self._make_handler(request)._set_nodelay()
+        self.assertFalse(request.setsockopt.called)
+
+    def test_set_nodelay_ignores_errors(self):
+        """ Test that a failure to set TCP_NODELAY does not break a tunnel """
+        request = mock.Mock(family=socket.AF_INET)
+        request.setsockopt.side_effect = socket.error('not supported')
+        self._make_handler(request)._set_nodelay()
+        request.setsockopt.assert_called_once_with(
+            socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+        )
 
     def test_parse_arguments_short(self):
         """ Test CLI argument parsing with short parameter names """
