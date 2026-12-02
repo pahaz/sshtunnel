@@ -16,6 +16,7 @@ import random
 import string
 import sys
 import socket
+import struct
 import getpass
 import logging
 import argparse
@@ -263,6 +264,13 @@ def address_to_str(address):
     return str(address)
 
 
+def _remote_address_to_str(address):
+    """ Remote side of a tunnel, ``None`` for dynamic (SOCKS5) forwarding """
+    if address is None:
+        return 'SOCKS5 (dynamic)'
+    return address_to_str(address)
+
+
 def _remove_none_values(dictionary):
     """ Remove dictionary keys whose value is None """
     return list(map(dictionary.pop,
@@ -346,29 +354,21 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
                     )
                 self.request.sendall(data)
 
-    def handle(self):
-        uid = generate_random_string(5)
-        self.info = '#{0} <-- {1}'.format(
-            uid, self.client_address
-            or self.server.local_address
-        )
+    def _source_address(self):
         src_address = self.request.getpeername()
         if not isinstance(src_address, tuple):
             src_address = ('dummy', 12345)
-        try:
-            chan = self.ssh_transport.open_channel(
-                kind='direct-tcpip',
-                dest_addr=self.remote_address,
-                src_addr=src_address,
-                timeout=TUNNEL_TIMEOUT
-            )
-        except Exception as e:  # pragma: no cover
-            msg_tupe = 'ssh ' if isinstance(e, paramiko.SSHException) else ''
-            exc_msg = 'open new channel {0}error: {1}'.format(msg_tupe, e)
-            log_msg = '{0} {1}'.format(self.info, exc_msg)
-            self.logger.log(TRACE_LEVEL, log_msg)
-            raise HandlerSSHTunnelForwarderError(exc_msg)
+        return src_address
 
+    def _open_channel(self, dest_addr):
+        return self.ssh_transport.open_channel(
+            kind='direct-tcpip',
+            dest_addr=dest_addr,
+            src_addr=self._source_address(),
+            timeout=TUNNEL_TIMEOUT
+        )
+
+    def _serve_channel(self, chan):
         self.logger.log(TRACE_LEVEL, '{0} connected'.format(self.info))
         try:
             self._redirect(chan)
@@ -386,6 +386,178 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
             self.request.close()
             self.logger.log(TRACE_LEVEL,
                             '{0} connection closed.'.format(self.info))
+
+    def handle(self):
+        uid = generate_random_string(5)
+        self.info = '#{0} <-- {1}'.format(
+            uid, self.client_address
+            or self.server.local_address
+        )
+        try:
+            chan = self._open_channel(self.remote_address)
+        except Exception as e:  # pragma: no cover
+            msg_tupe = 'ssh ' if isinstance(e, paramiko.SSHException) else ''
+            exc_msg = 'open new channel {0}error: {1}'.format(msg_tupe, e)
+            log_msg = '{0} {1}'.format(self.info, exc_msg)
+            self.logger.log(TRACE_LEVEL, log_msg)
+            raise HandlerSSHTunnelForwarderError(exc_msg)
+
+        self._serve_channel(chan)
+
+
+class _Socks5Error(Exception):
+    """ SOCKS5 request that cannot be served, with the reply code to send """
+
+    def __init__(self, message, reply=None):
+        super(_Socks5Error, self).__init__(message)
+        self.reply = reply
+
+
+class _Socks5ForwardHandler(_ForwardHandler):
+    """
+    Handler for dynamic port forwarding (like ``ssh -D``): a SOCKS5 server
+    (RFC 1928, ``CONNECT`` command without authentication) that opens a
+    channel through the SSH gateway to the address requested by the client.
+    Domain names are sent unresolved to the gateway, which resolves them.
+    """
+    SOCKS_VERSION = 5
+    NO_AUTHENTICATION = 0x00
+    NO_ACCEPTABLE_METHODS = 0xFF
+    CMD_CONNECT = 0x01
+    ATYP_IPV4 = 0x01
+    ATYP_DOMAIN = 0x03
+    ATYP_IPV6 = 0x04
+    REP_SUCCEEDED = 0x00
+    REP_GENERAL_FAILURE = 0x01
+    REP_CONNECTION_REFUSED = 0x05
+    REP_COMMAND_NOT_SUPPORTED = 0x07
+    REP_ADDRESS_TYPE_NOT_SUPPORTED = 0x08
+
+    def _recv_exactly(self, size):
+        data = b''
+        while len(data) < size:
+            chunk = self.request.recv(size - len(data))
+            if not chunk:
+                raise _Socks5Error('connection closed by the client')
+            data += chunk
+        return data
+
+    def _send_reply(self, reply):
+        # VER, REP, RSV, ATYP (IPv4), BND.ADDR (0.0.0.0), BND.PORT (0)
+        self.request.sendall(struct.pack('!BBBBIH', self.SOCKS_VERSION,
+                                         reply, 0, self.ATYP_IPV4, 0, 0))
+
+    def _negotiate(self):
+        """
+        Read the SOCKS5 greeting and request from the client
+
+        Return:
+            tuple: (``str``, ``int``) address requested by the client
+        """
+        version, n_methods = struct.unpack('!BB', self._recv_exactly(2))
+        if version != self.SOCKS_VERSION:
+            raise _Socks5Error('unsupported SOCKS version {0}'
+                               .format(version))
+        methods = bytearray(self._recv_exactly(n_methods))
+        if self.NO_AUTHENTICATION not in methods:
+            self.request.sendall(struct.pack('!BB', self.SOCKS_VERSION,
+                                             self.NO_ACCEPTABLE_METHODS))
+            raise _Socks5Error('the client does not support connecting '
+                               'without authentication')
+        self.request.sendall(struct.pack('!BB', self.SOCKS_VERSION,
+                                         self.NO_AUTHENTICATION))
+
+        version, command, _, address_type = struct.unpack(
+            '!BBBB', self._recv_exactly(4)
+        )
+        if version != self.SOCKS_VERSION:
+            raise _Socks5Error('unsupported SOCKS version {0}'
+                               .format(version), self.REP_GENERAL_FAILURE)
+        if address_type == self.ATYP_IPV4:
+            host = socket.inet_ntoa(self._recv_exactly(4))
+        elif address_type == self.ATYP_DOMAIN:
+            length = bytearray(self._recv_exactly(1))[0]
+            try:
+                host = self._recv_exactly(length).decode('utf-8')
+            except UnicodeDecodeError:
+                raise _Socks5Error('invalid domain name',
+                                   self.REP_GENERAL_FAILURE)
+        elif address_type == self.ATYP_IPV6:
+            host = socket.inet_ntop(socket.AF_INET6, self._recv_exactly(16))
+        else:
+            raise _Socks5Error('unsupported address type {0}'
+                               .format(address_type),
+                               self.REP_ADDRESS_TYPE_NOT_SUPPORTED)
+        (port, ) = struct.unpack('!H', self._recv_exactly(2))
+        if command != self.CMD_CONNECT:
+            raise _Socks5Error('unsupported command {0}'.format(command),
+                               self.REP_COMMAND_NOT_SUPPORTED)
+        return host, port
+
+    def _reply_and_close(self, reply):
+        try:
+            self._send_reply(reply)
+        except socket.error:
+            pass
+        self.request.close()
+
+    def _read_request(self):
+        """
+        Negotiate with the SOCKS5 client, reply to it and close the
+        connection if its request cannot be served
+
+        Return:
+            tuple or None: requested address, ``None`` if it was rejected
+        """
+        try:
+            self.request.settimeout(TUNNEL_TIMEOUT)
+            try:
+                return self._negotiate()
+            finally:
+                self.request.settimeout(None)
+        except (_Socks5Error, socket.error, struct.error) as e:
+            self.logger.debug('{0} SOCKS5 request rejected: {1}'
+                              .format(self.info, e))
+            reply = getattr(e, 'reply', None)
+            if reply is None:
+                self.request.close()
+            else:
+                self._reply_and_close(reply)
+        return None
+
+    def handle(self):
+        uid = generate_random_string(5)
+        self.info = '#{0} <-- {1}'.format(
+            uid, self.client_address
+            or self.server.local_address
+        )
+        self.remote_address = self._read_request()
+        if self.remote_address is None:
+            return
+
+        self.info = '{0} -> {1}'.format(self.info,
+                                        address_to_str(self.remote_address))
+        try:
+            chan = self._open_channel(self.remote_address)
+        except Exception as e:
+            self.logger.error('{0} could not open a channel through the SSH '
+                              'gateway: {1}'.format(self.info, repr(e)))
+            if isinstance(e, paramiko.ChannelException) and \
+                    e.code == paramiko.OPEN_FAILED_CONNECT_FAILED:
+                self._reply_and_close(self.REP_CONNECTION_REFUSED)
+            else:
+                self._reply_and_close(self.REP_GENERAL_FAILURE)
+            return
+
+        try:
+            self._send_reply(self.REP_SUCCEEDED)
+        except socket.error as e:
+            self.logger.log(TRACE_LEVEL, '{0} error: {1}'
+                            .format(self.info, repr(e)))
+            chan.close()
+            self.request.close()
+            return
+        self._serve_channel(chan)
 
 
 class _ForwardServer(socketserver.TCPServer):  # Not Threading
@@ -433,11 +605,13 @@ class _ForwardServer(socketserver.TCPServer):  # Not Threading
 
     @property
     def remote_host(self):
-        return self.RequestHandlerClass.remote_address[0]
+        remote_address = self.RequestHandlerClass.remote_address
+        return remote_address[0] if remote_address else None
 
     @property
     def remote_port(self):
-        return self.RequestHandlerClass.remote_address[1]
+        remote_address = self.RequestHandlerClass.remote_address
+        return remote_address[1] if remote_address else None
 
 
 class _ThreadingForwardServer(socketserver.ThreadingMixIn, _ForwardServer):
@@ -478,11 +652,13 @@ class _StreamForwardServer(_StreamServer):
 
     @property
     def remote_host(self):
-        return self.RequestHandlerClass.remote_address[0]
+        remote_address = self.RequestHandlerClass.remote_address
+        return remote_address[0] if remote_address else None
 
     @property
     def remote_port(self):
-        return self.RequestHandlerClass.remote_address[1]
+        remote_address = self.RequestHandlerClass.remote_address
+        return remote_address[1] if remote_address else None
 
 
 class _ThreadingStreamForwardServer(socketserver.ThreadingMixIn,
@@ -639,6 +815,36 @@ class SSHTunnelForwarder(object):
             Default: ``[remote_bind_address]``
 
             .. versionadded:: 0.0.4
+
+            .. versionchanged:: 0.5.2
+                Optional when ``dynamic_bind_address`` or
+                ``dynamic_bind_addresses`` is set
+
+        dynamic_bind_address (tuple):
+            Local tuple in the format (``str``, ``int``) where a SOCKS5
+            proxy is started for dynamic port forwarding, like
+            ``ssh -D``. Every connection made through this proxy is
+            forwarded through ``REMOTE GATEWAY`` to the address requested
+            by the SOCKS client. Domain names are resolved by
+            ``REMOTE GATEWAY``. Only the ``CONNECT`` command without
+            authentication is supported, so bind it to a local address
+            such as ``('127.0.0.1', 1080)``. A port of ``0`` or a missing
+            port picks a random free port.
+
+            The proxy is listed in :attr:`.local_bind_addresses` (after
+            the static tunnels) but not in :attr:`.tunnel_bindings`
+
+            Default: ``None`` (disabled)
+
+            .. versionadded:: 0.5.2
+
+        dynamic_bind_addresses (list[tuple]):
+            List of tuples (in the same format as
+            ``dynamic_bind_address``) to start more than one SOCKS5 proxy
+
+            Default: ``[dynamic_bind_address]``
+
+            .. versionadded:: 0.5.2
 
         allow_agent (boolean):
             Enable/disable load of keys from an SSH agent
@@ -806,7 +1012,10 @@ class SSHTunnelForwarder(object):
         if self.skip_tunnel_checkup:
             self.tunnel_is_up[_srv.local_address] = True
             return
-        self.logger.info('Checking tunnel to: {0}'.format(_srv.remote_address))
+        remote = _srv.remote_address
+        if remote is None:
+            remote = _remote_address_to_str(remote)
+        self.logger.info('Checking tunnel to: {0}'.format(remote))
         if isinstance(_srv.local_address, string_types):  # UNIX stream
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         else:
@@ -820,19 +1029,13 @@ class SSHTunnelForwarder(object):
             self.tunnel_is_up[_srv.local_address] = _srv.tunnel_ok.get(
                 timeout=TUNNEL_TIMEOUT * 1.1
             )
-            self.logger.debug(
-                'Tunnel to {0} is DOWN'.format(_srv.remote_address)
-            )
+            self.logger.debug('Tunnel to {0} is DOWN'.format(remote))
         except socket.error:
-            self.logger.debug(
-                'Tunnel to {0} is DOWN'.format(_srv.remote_address)
-            )
+            self.logger.debug('Tunnel to {0} is DOWN'.format(remote))
             self.tunnel_is_up[_srv.local_address] = False
 
         except queue.Empty:
-            self.logger.debug(
-                'Tunnel to {0} is UP'.format(_srv.remote_address)
-            )
+            self.logger.debug('Tunnel to {0} is UP'.format(remote))
             self.tunnel_is_up[_srv.local_address] = True
         finally:
             s.close()
@@ -841,7 +1044,10 @@ class SSHTunnelForwarder(object):
         """
         Make SSH Handler class
         """
-        class Handler(_ForwardHandler):
+        base_handler = _ForwardHandler if remote_address_ is not None \
+            else _Socks5ForwardHandler
+
+        class Handler(base_handler):
             remote_address = remote_address_
             ssh_transport = self._transport
             logger = self.logger
@@ -880,7 +1086,7 @@ class SSHTunnelForwarder(object):
                     'Problem setting up ssh {0} <> {1} forwarder. You can '
                     'suppress this exception by using the `mute_exceptions`'
                     'argument'.format(address_to_str(local_bind_address),
-                                      address_to_str(remote_address))
+                                      _remote_address_to_str(remote_address))
                 )
         except IOError:
             self._raise(
@@ -888,7 +1094,7 @@ class SSHTunnelForwarder(object):
                 "Couldn't open tunnel {0} <> {1} might be in use or "
                 "destination not reachable".format(
                     address_to_str(local_bind_address),
-                    address_to_str(remote_address)
+                    _remote_address_to_str(remote_address)
                 )
             )
 
@@ -914,6 +1120,8 @@ class SSHTunnelForwarder(object):
             compression=None,
             allow_agent=True,  # look for keys from an SSH agent
             host_pkey_directories=None,  # look for keys in ~/.ssh
+            dynamic_bind_address=None,
+            dynamic_bind_addresses=None,
             *args,
             **kwargs  # for backwards compatibility
     ):
@@ -950,10 +1158,18 @@ class SSHTunnelForwarder(object):
         if kwargs:
             raise ValueError('Unknown arguments: {0}'.format(kwargs))
 
-        # remote binds
-        self._remote_binds = self._get_binds(remote_bind_address,
-                                             remote_bind_addresses,
-                                             is_remote=True)
+        # dynamic (SOCKS5) binds
+        self._dynamic_binds = self._get_binds(dynamic_bind_address,
+                                              dynamic_bind_addresses,
+                                              addr_kind='dynamic')
+        # remote binds, optional when only dynamic forwarding is requested
+        if remote_bind_address or remote_bind_addresses or \
+                not self._dynamic_binds:
+            self._remote_binds = self._get_binds(remote_bind_address,
+                                                 remote_bind_addresses,
+                                                 is_remote=True)
+        else:
+            self._remote_binds = []
         # local binds
         self._local_binds = self._get_binds(local_bind_address,
                                             local_bind_addresses)
@@ -1244,7 +1460,10 @@ class SSHTunnelForwarder(object):
                 msg = template.format(self.ssh_host, self.ssh_port, e.args[0])
                 self.logger.error(msg)
                 return
-        for (rem, loc) in zip(self._remote_binds, self._local_binds):
+        # dynamic (SOCKS5) forwarders have no fixed remote address
+        binds = list(zip(self._remote_binds, self._local_binds)) + \
+            [(None, loc) for loc in self._dynamic_binds]
+        for (rem, loc) in binds:
             try:
                 self._make_ssh_forward_server(rem, loc)
             except BaseSSHTunnelForwarderError as e:
@@ -1252,8 +1471,9 @@ class SSHTunnelForwarder(object):
                 self.logger.error(msg)
 
     @staticmethod
-    def _get_binds(bind_address, bind_addresses, is_remote=False):
-        addr_kind = 'remote' if is_remote else 'local'
+    def _get_binds(bind_address, bind_addresses, is_remote=False,
+                   addr_kind=None):
+        addr_kind = addr_kind or ('remote' if is_remote else 'local')
 
         if not bind_address and not bind_addresses:
             if is_remote:
@@ -1497,13 +1717,13 @@ class SSHTunnelForwarder(object):
         """
         self.logger.info('Opening tunnel: {0} <> {1}'.format(
             address_to_str(_srv.local_address),
-            address_to_str(_srv.remote_address))
+            _remote_address_to_str(_srv.remote_address))
         )
         _srv.serve_forever(poll_interval)  # blocks until finished
 
         self.logger.info('Tunnel: {0} <> {1} released'.format(
             address_to_str(_srv.local_address),
-            address_to_str(_srv.remote_address))
+            _remote_address_to_str(_srv.remote_address))
         )
 
     def _stop_transport(self, force=False):
@@ -1523,7 +1743,7 @@ class SSHTunnelForwarder(object):
             status = 'up' if self.tunnel_is_up[_srv.local_address] else 'down'
             self.logger.info('Shutting down tunnel: {0} <> {1} ({2})'.format(
                 address_to_str(_srv.local_address),
-                address_to_str(_srv.remote_address),
+                _remote_address_to_str(_srv.remote_address),
                 status
             ))
             _srv.shutdown()
@@ -1621,7 +1841,8 @@ class SSHTunnelForwarder(object):
         """
         return dict((_server.remote_address, _server.local_address) for
                     _server in self._server_list if
-                    self.tunnel_is_up[_server.local_address])
+                    _server.remote_address is not None
+                    and self.tunnel_is_up[_server.local_address])
 
     @property
     def is_active(self):
@@ -1663,6 +1884,8 @@ class SSHTunnelForwarder(object):
                                     'logging level: {12}',
                                     'local binds: {13}',
                                     'remote binds: {14}'])
+        if self._dynamic_binds:
+            template += os.linesep + 'dynamic binds: {15}'
         return (template.format(
             self.__class__,
             self.ssh_host,
@@ -1680,6 +1903,7 @@ class SSHTunnelForwarder(object):
             logging.getLevelName(self.logger.level),
             self._local_binds,
             self._remote_binds,
+            self._dynamic_binds,
         ))
 
     def __repr__(self):

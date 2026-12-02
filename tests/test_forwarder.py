@@ -5,6 +5,7 @@ import sys
 import random
 import select
 import socket
+import struct
 import getpass
 import logging
 import argparse
@@ -105,6 +106,43 @@ sshtunnel.SSH_TIMEOUT = 1.0
 
 
 # TESTS
+
+def socks5_request(proxy_address, host, port, address_type=1, command=1,
+                   methods=b'\x00'):
+    """
+    Open a SOCKS5 connection to ``proxy_address`` and send a request
+
+    Return:
+        tuple: (socket, method selected by the proxy, reply code or None)
+    """
+    s = socket.create_connection(proxy_address, timeout=THREADS_TIMEOUT)
+    s.sendall(struct.pack('!BB', 5, len(methods)) + methods)
+    method = bytearray(recv_exactly(s, 2))[1]
+    if method != 0:
+        return s, method, None
+    if address_type == 1:
+        address = socket.inet_aton(host)
+    elif address_type == 3:
+        address = struct.pack('!B', len(host)) + host.encode()
+    elif address_type == 4:
+        address = socket.inet_pton(socket.AF_INET6, host)
+    else:
+        address = b'\x00' * 4
+    s.sendall(struct.pack('!BBBB', 5, command, 0, address_type) + address
+              + struct.pack('!H', port))
+    reply = bytearray(recv_exactly(s, 10))
+    return s, method, reply[1]
+
+
+def recv_exactly(s, size):
+    data = b''
+    while len(data) < size:
+        chunk = s.recv(size - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
 
 class MockLoggingHandler(logging.Handler, object):
     """Mock logging handler to check for expected logs.
@@ -1438,6 +1476,114 @@ class SSHClientTest(unittest.TestCase):
                 ('127.0.0.1', local_ports[1])
             )
 
+    def _direct_tcpip_destinations(self):
+        return [msg for msg in self.sshtunnel_log_messages['debug']
+                if 'check_channel_direct_tcpip_request' in msg]
+
+    def test_dynamic_forwarding_ipv4(self):
+        """ A SOCKS5 CONNECT to an IPv4 address goes through the gateway """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            dynamic_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        ) as server:
+            proxy = ('127.0.0.1', server.local_bind_port)
+            s, method, reply = socks5_request(proxy, self.eaddr, self.eport)
+            try:
+                self.assertEqual(method, 0)
+                self.assertEqual(reply, 0)
+                message = get_random_string().encode()
+                s.sendall(message)
+                self.assertEqual(recv_exactly(s, len(message)), message)
+            finally:
+                s.close()
+            destinations = self._direct_tcpip_destinations()
+            self.assertEqual(len(destinations), 1)
+            self.assertIn(str((self.eaddr, self.eport)), destinations[0])
+
+    def test_dynamic_forwarding_sends_domain_name_to_gateway(self):
+        """ Domain names are not resolved locally but by the gateway """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            dynamic_bind_address=('127.0.0.1', ),
+            logger=self.log,
+        ) as server:
+            proxy = ('127.0.0.1', server.local_bind_port)
+            s, _, reply = socks5_request(proxy, 'echo.example.invalid',
+                                         self.eport, address_type=3)
+            try:
+                self.assertEqual(reply, 0)
+                message = get_random_string().encode()
+                s.sendall(message)
+                self.assertEqual(recv_exactly(s, len(message)), message)
+            finally:
+                s.close()
+            destinations = self._direct_tcpip_destinations()
+            self.assertEqual(len(destinations), 1)
+            self.assertIn(str(('echo.example.invalid', self.eport)),
+                          destinations[0])
+
+    def test_dynamic_forwarding_with_static_tunnel(self):
+        """ Dynamic and static forwarding can be used together """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.eport),
+            dynamic_bind_addresses=[('127.0.0.1', 0), ('127.0.0.1', 0)],
+            logger=self.log,
+        ) as server:
+            self.assertEqual(len(server.local_bind_ports), 3)
+            self.assertTrue(all(server.tunnel_is_up.values()))
+            self.assertEqual(list(server.tunnel_bindings.keys()),
+                             [(self.eaddr, self.eport)])
+            self.assertEqual(server.tunnel_bindings[(self.eaddr, self.eport)],
+                             server.local_bind_addresses[0])
+            with self.assertRaises(sshtunnel.BaseSSHTunnelForwarderError):
+                server.local_bind_port
+            self.assertIn('dynamic binds: ', str(server))
+
+    def test_dynamic_bind_without_remote_bind_address(self):
+        """ remote_bind_address is optional with dynamic forwarding """
+        server = open_tunnel(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            dynamic_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        )
+        self.assertEqual(server._remote_binds, [])
+        self.assertEqual(server._local_binds, [])
+        self.assertEqual(server._dynamic_binds, [('127.0.0.1', 0)])
+
+    def test_dynamic_bind_address_and_addresses_are_exclusive(self):
+        with self.assertRaises(ValueError) as e:
+            open_tunnel(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                dynamic_bind_address=('127.0.0.1', 0),
+                dynamic_bind_addresses=[('127.0.0.1', 0)],
+                logger=self.log,
+            )
+        self.assertIn('dynamic_bind_address', str(e.exception))
+
+    def test_local_bind_address_without_remote_bind_address_raises(self):
+        """ Static local binds still need a remote bind address """
+        with self.assertRaises(ValueError):
+            open_tunnel(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                dynamic_bind_address=('127.0.0.1', 0),
+                local_bind_address=('127.0.0.1', 0),
+                logger=self.log,
+            )
+
     def check_make_ssh_forward_server_sets_daemon(self, case):
         self.start_echo_and_ssh_server()
         tunnel = sshtunnel.open_tunnel(
@@ -1512,6 +1658,122 @@ class SSHClientTest(unittest.TestCase):
                 for msg in self.sshtunnel_log_messages['info'])
         )
         shutil.rmtree(tmp_dir)
+
+
+class _FakeTransport(object):
+    """ Transport that records the requested channels and refuses them """
+
+    def __init__(self, exception):
+        self.exception = exception
+        self.destinations = []
+
+    def open_channel(self, kind, dest_addr, src_addr, timeout):
+        self.destinations.append(dest_addr)
+        raise self.exception
+
+
+class Socks5HandlerTest(unittest.TestCase):
+    """ SOCKS5 negotiation of the dynamic forwarding handler """
+
+    def run_handler(self, exception=None):
+        """
+        Run the handler on one end of a socket pair in a thread
+
+        Return:
+            tuple: (client socket, fake transport, handler thread)
+        """
+        client, server_side = socket.socketpair()
+        client.settimeout(THREADS_TIMEOUT)
+        transport = _FakeTransport(
+            exception or paramiko.ChannelException(
+                paramiko.OPEN_FAILED_CONNECT_FAILED, 'Connect failed'
+            )
+        )
+
+        class Handler(sshtunnel._Socks5ForwardHandler):
+            remote_address = None
+            ssh_transport = transport
+            logger = sshtunnel.create_logger(loglevel='DEBUG')
+
+        class FakeServer(object):
+            local_address = ('127.0.0.1', 1080)
+
+        thread = threading.Thread(
+            target=Handler,
+            args=(server_side, ('127.0.0.1', 50000), FakeServer())
+        )
+        thread.daemon = True
+        thread.start()
+        self.addCleanup(client.close)
+        return client, transport, thread
+
+    def assert_reply(self, client, thread, reply):
+        data = bytearray(recv_exactly(client, 10))
+        self.assertEqual(data[:2], bytearray([5, reply]))
+        thread.join(THREADS_TIMEOUT)
+        self.assertFalse(thread.is_alive())
+        self.assert_closed(client)
+
+    def assert_closed(self, client):
+        try:
+            data = client.recv(1)
+        except socket.error:  # reset when the handler left data unread
+            data = b''
+        self.assertEqual(data, b'')
+
+    def send_request(self, client, request, methods=b'\x00'):
+        client.sendall(struct.pack('!BB', 5, len(methods)) + methods)
+        self.assertEqual(recv_exactly(client, 2), b'\x05\x00')
+        client.sendall(request)
+
+    def test_ipv6_destination_and_connection_refused(self):
+        client, transport, thread = self.run_handler()
+        self.send_request(client, b'\x05\x01\x00\x04'
+                          + socket.inet_pton(socket.AF_INET6, '::1')
+                          + struct.pack('!H', 8080))
+        self.assert_reply(client, thread, 5)
+        self.assertEqual(transport.destinations, [('::1', 8080)])
+
+    def test_general_failure_when_channel_cannot_be_opened(self):
+        client, transport, thread = self.run_handler(
+            paramiko.SSHException('channel closed')
+        )
+        self.send_request(client, b'\x05\x01\x00\x01'
+                          + socket.inet_aton('10.0.0.1')
+                          + struct.pack('!H', 5432))
+        self.assert_reply(client, thread, 1)
+        self.assertEqual(transport.destinations, [('10.0.0.1', 5432)])
+
+    def test_unsupported_command(self):
+        client, transport, thread = self.run_handler()
+        self.send_request(client, b'\x05\x02\x00\x01'  # BIND
+                          + socket.inet_aton('10.0.0.1')
+                          + struct.pack('!H', 5432))
+        self.assert_reply(client, thread, 7)
+        self.assertEqual(transport.destinations, [])
+
+    def test_unsupported_address_type(self):
+        client, transport, thread = self.run_handler()
+        self.send_request(client, b'\x05\x01\x00\x05')
+        self.assert_reply(client, thread, 8)
+        self.assertEqual(transport.destinations, [])
+
+    def test_authentication_is_not_supported(self):
+        client, transport, thread = self.run_handler()
+        client.sendall(b'\x05\x01\x02')  # username/password only
+        self.assertEqual(recv_exactly(client, 2), b'\x05\xff')
+        thread.join(THREADS_TIMEOUT)
+        self.assertFalse(thread.is_alive())
+        self.assert_closed(client)
+        self.assertEqual(transport.destinations, [])
+
+    def test_wrong_socks_version(self):
+        client, transport, thread = self.run_handler()
+        client.sendall(b'\x04\x01\x00\x50\x0a\x00\x00\x01\x00')
+        thread.join(THREADS_TIMEOUT)
+        self.assertFalse(thread.is_alive())
+        self.assert_closed(client)
+        self.assertEqual(transport.destinations, [])
 
 
 class AuxiliaryTest(unittest.TestCase):
