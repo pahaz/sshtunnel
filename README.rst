@@ -213,6 +213,35 @@ time.
                 ssh.exec_command(...)
 
 
+Example 5
+---------
+
+Dynamic port forwarding, like ``ssh -D``: a local SOCKS5 proxy that forwards
+each connection through the SSH gateway to the address requested by the
+client. Domain names are resolved by the gateway, so use the ``socks5h://``
+scheme (it requires ``requests[socks]``):
+
+.. code-block:: python
+
+    import requests
+    from sshtunnel import SSHTunnelForwarder
+
+    with SSHTunnelForwarder(
+        'pahaz.urfuclub.ru',
+        ssh_username='pahaz',
+        ssh_password='secret',
+        dynamic_bind_address=('127.0.0.1', 1080),
+    ) as server:
+        proxy = 'socks5h://127.0.0.1:{0}'.format(server.local_bind_port)
+        print(requests.get('http://intranet.local/',
+                           proxies={'http': proxy, 'https': proxy}).text)
+
+Only the ``CONNECT`` command without authentication is supported, so bind the
+proxy to a local address. ``dynamic_bind_address`` can be combined with
+``remote_bind_address``; use ``dynamic_bind_addresses`` to start more than one
+proxy.
+
+
 CLI usage
 =========
 
