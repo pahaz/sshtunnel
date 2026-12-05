@@ -99,6 +99,10 @@ PKEY_FILE = 'testrsa.key'
 ENCRYPTED_PKEY_FILE = 'testrsa_encrypted.key'
 TEST_CONFIG_FILE = 'testconfig'
 TEST_UNIX_SOCKET = get_test_data_path('test_socket')
+# port the test SSH server "allocates" when a port forward to port 0 is asked
+ALLOCATED_PORT = 54321
+# bind address the test SSH server refuses to forward
+DENIED_ADDRESS = '192.0.2.1'
 
 sshtunnel.TRACE = True
 sshtunnel.SSH_TIMEOUT = 1.0
@@ -140,6 +144,8 @@ class NullServer(paramiko.ServerInterface):
         # Allow tests to enable/disable specific key types
         self.__allowed_keys = kwargs.pop('allowed_keys', [])
         self.log = kwargs.pop('log', sshtunnel.create_logger(loglevel='DEBUG'))
+        self.port_forward_requests = []
+        self.port_forward_cancels = []
         super(NullServer, self).__init__(*args, **kwargs)
 
     def check_channel_forward_agent_request(self, channel):
@@ -183,8 +189,17 @@ class NullServer(paramiko.ServerInterface):
         return True
 
     def check_port_forward_request(self, address, port):
-        self.log.debug('NullServer.check_port_forward_request()')
-        return True
+        self.log.debug('NullServer.check_port_forward_request({0}, {1})'
+                       .format(address, port))
+        self.port_forward_requests.append((address, port))
+        if address == DENIED_ADDRESS:
+            return False
+        return port or ALLOCATED_PORT
+
+    def cancel_port_forward_request(self, address, port):
+        self.log.debug('NullServer.cancel_port_forward_request({0}, {1})'
+                       .format(address, port))
+        self.port_forward_cancels.append((address, port))
 
     def check_global_request(self, kind, msg):
         self.log.debug('NullServer.check_port_forward_request()')
@@ -324,6 +339,7 @@ class SSHClientTest(unittest.TestCase):
         self.ts.add_server_key(host_key)
         server = NullServer(allowed_keys=FINGERPRINTS.keys(),
                             log=self.log)
+        self.ssh_server = server
         t = threading.Thread(target=self._do_forwarding,
                              name='forward-server')
         t.daemon = DAEMON_THREADS
@@ -1437,6 +1453,260 @@ class SSHClientTest(unittest.TestCase):
                 server.tunnel_bindings[(self.eaddr, remote_ports[1])],
                 ('127.0.0.1', local_ports[1])
             )
+
+    def _open_reverse_connection(self, bind_address):
+        """
+        Act as the gateway accepting a connection on ``bind_address``:
+        open a ``forwarded-tcpip`` channel to the client
+        """
+        return self.ts.open_forwarded_tcpip_channel(('127.0.0.1', 4321),
+                                                    bind_address)
+
+    def _assert_echo(self, chan, data=b'reverse tunnel'):
+        chan.settimeout(THREADS_TIMEOUT)
+        chan.sendall(data)
+        received = b''
+        while len(received) < len(data):
+            chunk = chan.recv(1024)
+            if not chunk:
+                break
+            received += chunk
+        self.assertEqual(received, data)
+
+    def _assert_channel_is_closed(self, chan):
+        chan.settimeout(THREADS_TIMEOUT)
+        self.assertEqual(chan.recv(1024), b'')
+
+    def test_reverse_forwarding(self):
+        """
+        Test that a connection accepted by the gateway is forwarded to the
+        local target (remote port forwarding, like ``ssh -R``)
+        """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            reverse_bind_address=('127.0.0.1', 7777),
+            reverse_target_address=(self.eaddr, self.eport),
+            logger=self.log,
+        ) as server:
+            self.assertTrue(server.is_alive)
+            self.assertListEqual(self.ssh_server.port_forward_requests,
+                                 [('127.0.0.1', 7777)])
+            self.assertListEqual(server.reverse_bind_ports, [7777])
+            self.assertListEqual(server.reverse_bind_addresses,
+                                 [('127.0.0.1', 7777)])
+            self.assertDictEqual(server.reverse_tunnel_bindings,
+                                 {('127.0.0.1', 7777):
+                                  (self.eaddr, self.eport)})
+            # no local side tunnels
+            self.assertListEqual(server.local_bind_ports, [])
+            self.assertDictEqual(server.tunnel_bindings, {})
+            self.assertIn(
+                'reverse binds: {0}'.format(
+                    [(('127.0.0.1', 7777), (self.eaddr, self.eport))]
+                ),
+                str(server).split(linesep)
+            )
+            chan = self._open_reverse_connection(('127.0.0.1', 7777))
+            self._assert_echo(chan)
+            chan.close()
+        # the forward is cancelled when the tunnel is stopped
+        self.assertListEqual(self.ssh_server.port_forward_cancels,
+                             [('127.0.0.1', 7777)])
+        self.assertDictEqual(server.reverse_tunnel_bindings, {})
+        self.assertFalse(server.is_alive)
+
+    def test_reverse_forwarding_several_tunnels(self):
+        """
+        Test several reverse tunnels: each connection goes to the target of
+        its tunnel, a port chosen by the gateway is reported and a target
+        that is not reachable only closes its own connection
+        """
+        closed_sock, closed_addr, closed_port = self.make_socket()
+        closed_sock.close()  # nothing listens on this port anymore
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            reverse_bind_addresses=[('127.0.0.1', 0), ('127.0.0.1', 7778)],
+            reverse_target_addresses=[(self.eaddr, self.eport),
+                                      (closed_addr, closed_port)],
+            logger=self.log,
+        ) as server:
+            self.assertListEqual(server.reverse_bind_ports,
+                                 [ALLOCATED_PORT, 7778])
+            chan = self._open_reverse_connection(('127.0.0.1', 7778))
+            self._assert_channel_is_closed(chan)
+            self.assertTrue(any(
+                msg.startswith('Could not connect to {0}:{1}'
+                               .format(closed_addr, closed_port))
+                for msg in self.sshtunnel_log_messages['error']
+            ))
+            # the gateway may report the bind address in another form
+            chan = self._open_reverse_connection(('localhost',
+                                                  ALLOCATED_PORT))
+            self._assert_echo(chan)
+            chan.close()
+            # connection to a port that has no reverse tunnel
+            chan = self._open_reverse_connection(('127.0.0.1', 7779))
+            self._assert_channel_is_closed(chan)
+            self.assertIn('No reverse tunnel is bound to 127.0.0.1:7779',
+                          self.sshtunnel_log_messages['error'])
+            self.assertTrue(server.is_alive)
+
+    def test_reverse_forwarding_with_local_tunnel(self):
+        """
+        Test a reverse tunnel together with a regular (local) tunnel
+        """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.eport),
+            reverse_bind_address=('', 7777),
+            reverse_target_address=(self.eaddr, self.eport),
+            logger=self.log,
+        ) as server:
+            self.assertEqual(len(server.local_bind_ports), 1)
+            self.assertDictEqual(
+                server.tunnel_bindings,
+                {(self.eaddr, self.eport): server.local_bind_address}
+            )
+            self.assertListEqual(server.reverse_bind_addresses,
+                                 [('', 7777)])
+            chan = self._open_reverse_connection(('', 7777))
+            self._assert_echo(chan)
+            chan.close()
+            # the regular tunnel works as well
+            s = socket.create_connection(server.local_bind_address)
+            s.settimeout(THREADS_TIMEOUT)
+            s.sendall(b'local tunnel')
+            self.assertEqual(s.recv(1024), b'local tunnel')
+            s.close()
+
+    def test_reverse_bind_ports_after_stop(self):
+        """
+        Test that the reverse tunnels are cancelled by `stop()` and that
+        their properties need a started tunnel
+        """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            reverse_bind_address=('127.0.0.1', 7777),
+            reverse_target_address=(self.eaddr, self.eport),
+            logger=self.log,
+        ) as server:
+            server.stop()
+            self.assertFalse(server.is_alive)
+            with self.assertRaises(sshtunnel.BaseSSHTunnelForwarderError):
+                server.reverse_bind_ports
+        self.assertListEqual(self.ssh_server.port_forward_cancels,
+                             [('127.0.0.1', 7777)])
+
+    def test_reverse_forwarding_denied_by_gateway(self):
+        """
+        Test that an error is logged and raised when the gateway refuses
+        the only requested reverse tunnel
+        """
+        self.start_echo_and_ssh_server()
+        server = open_tunnel(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            reverse_bind_address=(DENIED_ADDRESS, 7777),
+            reverse_target_address=(self.eaddr, self.eport),
+            logger=self.log,
+        )
+        with self.assertRaises(sshtunnel.HandlerSSHTunnelForwarderError):
+            server.start()
+        self.assertTrue(any(
+            msg.startswith('Problem setting SSH Forwarder up: could not '
+                           'open reverse tunnel {0}:7777'
+                           .format(DENIED_ADDRESS))
+            for msg in self.sshtunnel_log_messages['error']
+        ))
+        self.assertFalse(server.is_alive)
+        self.assertDictEqual(server.reverse_tunnel_bindings, {})
+        server.stop()
+
+    def test_reverse_forwarding_one_denied_by_gateway(self):
+        """
+        Test that the other reverse tunnels are open when the gateway
+        refuses one of them
+        """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            reverse_bind_addresses=[(DENIED_ADDRESS, 7777),
+                                    ('127.0.0.1', 7778)],
+            reverse_target_addresses=[(self.eaddr, self.eport),
+                                      (self.eaddr, self.eport)],
+            logger=self.log,
+        ) as server:
+            self.assertListEqual(server.reverse_bind_addresses,
+                                 [('127.0.0.1', 7778)])
+            chan = self._open_reverse_connection(('127.0.0.1', 7778))
+            self._assert_echo(chan)
+            chan.close()
+
+    def test_reverse_bind_does_not_need_remote_bind_address(self):
+        """
+        Test that `remote_bind_address` is optional with a reverse tunnel
+        """
+        server = open_tunnel(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            reverse_bind_address=('127.0.0.1', 7777),
+            reverse_target_address=(self.eaddr, self.eport),
+        )
+        self.assertListEqual(server._remote_binds, [])
+        self.assertListEqual(server._local_binds, [])
+        # a local bind still needs its remote bind
+        with self.assertRaises(ValueError):
+            open_tunnel(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                local_bind_address=('127.0.0.1', self.randomize_eport()),
+                reverse_bind_address=('127.0.0.1', 7777),
+                reverse_target_address=(self.eaddr, self.eport),
+            )
+
+    def test_reverse_bind_arguments_are_checked(self):
+        """
+        Test the validation of the reverse tunnel arguments
+        """
+        bind = ('127.0.0.1', 7777)
+        target = (self.eaddr, self.eport)
+        for kwargs in [
+            # singular and plural forms are exclusive
+            dict(reverse_bind_address=bind,
+                 reverse_bind_addresses=[bind],
+                 reverse_target_address=target),
+            dict(reverse_bind_address=bind,
+                 reverse_target_address=target,
+                 reverse_target_addresses=[target]),
+            # each bind address needs a target address
+            dict(reverse_bind_address=bind),
+            dict(reverse_target_address=target),
+            dict(reverse_bind_addresses=[bind, bind],
+                 reverse_target_addresses=[target]),
+            # the address format is checked
+            dict(reverse_bind_address=['127.0.0.1', 7777],
+                 reverse_target_address=target),
+        ]:
+            with self.assertRaises((ValueError, AssertionError)):
+                open_tunnel(
+                    (self.saddr, self.sport),
+                    ssh_username=SSH_USERNAME,
+                    ssh_password=SSH_PASSWORD,
+                    remote_bind_address=(self.eaddr, self.eport),
+                    **kwargs
+                )
 
     def check_make_ssh_forward_server_sets_daemon(self, case):
         self.start_echo_and_ssh_server()

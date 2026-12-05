@@ -213,6 +213,36 @@ time.
                 ssh.exec_command(...)
 
 
+Example 5
+---------
+
+Remote port forwarding, like ``ssh -R 8080:127.0.0.1:8000``: the SSH server
+listens on its port 8080 and every connection made to it is forwarded to
+``127.0.0.1:8000`` on the local side, so a local service is reachable from
+the remote server.
+
+.. code-block:: python
+
+    import time
+    from sshtunnel import SSHTunnelForwarder
+
+    with SSHTunnelForwarder(
+        'ssh.example.com',
+        ssh_username='user',
+        ssh_password='secret',
+        reverse_bind_address=('127.0.0.1', 8080),   # on the SSH server
+        reverse_target_address=('127.0.0.1', 8000)  # on the local side
+    ) as server:
+        print(server.reverse_bind_ports)  # [8080]
+        time.sleep(60)  # ssh.example.com:8080 goes to 127.0.0.1:8000
+
+Use port ``0`` to let the SSH server choose a free port and read it from
+``server.reverse_bind_ports``. Several reverse tunnels can be requested with
+``reverse_bind_addresses`` and ``reverse_target_addresses``, and they can be
+combined with ``remote_bind_address``. Which interfaces the SSH server really
+listens on depends on its ``GatewayPorts`` setting.
+
+
 CLI usage
 =========
 

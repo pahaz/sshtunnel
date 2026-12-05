@@ -388,6 +388,39 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
                             '{0} connection closed.'.format(self.info))
 
 
+class _ReverseForwardHandler(_ForwardHandler):
+    """
+    Handler for a connection accepted by the gateway (reverse tunnel)
+
+    ``request`` is the socket connected to the local target and ``channel``
+    is the ``forwarded-tcpip`` channel opened by the gateway
+    """
+
+    def __init__(self, request, channel, origin, target, logger):
+        self.channel = channel
+        self.remote_address = origin
+        self.target_address = target
+        self.logger = logger
+        _ForwardHandler.__init__(self, request, origin, None)
+
+    def handle(self):
+        self.info = '#{0} --> {1}'.format(generate_random_string(5),
+                                          self.target_address)
+        self.logger.log(TRACE_LEVEL, '{0} connected'.format(self.info))
+        try:
+            self._redirect(self.channel)
+        except socket.error:
+            self.logger.log(TRACE_LEVEL, '{0} sending RST'.format(self.info))
+        except Exception as e:
+            self.logger.log(TRACE_LEVEL,
+                            '{0} error: {1}'.format(self.info, repr(e)))
+        finally:
+            self.channel.close()
+            self.request.close()
+            self.logger.log(TRACE_LEVEL,
+                            '{0} connection closed.'.format(self.info))
+
+
 class _ForwardServer(socketserver.TCPServer):  # Not Threading
     """
     Non-threading version of the forward server
@@ -639,6 +672,46 @@ class SSHTunnelForwarder(object):
             Default: ``[remote_bind_address]``
 
             .. versionadded:: 0.0.4
+
+        reverse_bind_address (tuple):
+            Remote port forwarding, like ``ssh -R``: tuple in the format
+            (``str``, ``int``) representing the IP and port the
+            ``REMOTE GATEWAY`` listens on. Every connection made to it is
+            forwarded through the SSH connection to
+            ``reverse_target_address``, which is reached from the local side.
+            Use port ``0`` to let the gateway choose a free port (see
+            :attr:`.reverse_bind_ports`).
+
+            ``remote_bind_address`` is not required when a reverse tunnel is
+            requested.
+
+            .. note::
+                The gateway decides which interfaces it really listens on
+                (see ``GatewayPorts`` in ``sshd_config(5)``): by default
+                OpenSSH only binds the loopback address
+
+            .. versionadded:: 0.5.2
+
+        reverse_bind_addresses (list[tuple]):
+            In case more than one reverse tunnel is established at once, a
+            list of tuples (in the same format as ``reverse_bind_address``).
+            It needs as many items as ``reverse_target_addresses``
+
+            .. versionadded:: 0.5.2
+
+        reverse_target_address (tuple):
+            Tuple in the format (``str``, ``int``) representing the IP and
+            port, reachable from the local side, where the connections
+            accepted on ``reverse_bind_address`` are forwarded to
+
+            .. versionadded:: 0.5.2
+
+        reverse_target_addresses (list[tuple]):
+            List of tuples (in the same format as
+            ``reverse_target_address``), one for each item of
+            ``reverse_bind_addresses``
+
+            .. versionadded:: 0.5.2
 
         allow_agent (boolean):
             Enable/disable load of keys from an SSH agent
@@ -914,6 +987,10 @@ class SSHTunnelForwarder(object):
             compression=None,
             allow_agent=True,  # look for keys from an SSH agent
             host_pkey_directories=None,  # look for keys in ~/.ssh
+            reverse_bind_address=None,
+            reverse_bind_addresses=None,
+            reverse_target_address=None,
+            reverse_target_addresses=None,
             *args,
             **kwargs  # for backwards compatibility
     ):
@@ -950,10 +1027,26 @@ class SSHTunnelForwarder(object):
         if kwargs:
             raise ValueError('Unknown arguments: {0}'.format(kwargs))
 
+        # reverse tunnels: (gateway bind address, local target address)
+        self._reverse_binds = self._get_reverse_binds(
+            reverse_bind_address,
+            reverse_bind_addresses,
+            reverse_target_address,
+            reverse_target_addresses
+        )
+        self._reverse_forwards = []  # reverse tunnels that are open
+        self._reverse_threads = []  # threads serving their connections
+        self._reverse_lock = threading.Lock()
+
         # remote binds
-        self._remote_binds = self._get_binds(remote_bind_address,
-                                             remote_bind_addresses,
-                                             is_remote=True)
+        if self._reverse_binds and not (remote_bind_address
+                                        or remote_bind_addresses):
+            # remote port forwarding only
+            self._remote_binds = []
+        else:
+            self._remote_binds = self._get_binds(remote_bind_address,
+                                                 remote_bind_addresses,
+                                                 is_remote=True)
         # local binds
         self._local_binds = self._get_binds(local_bind_address,
                                             local_bind_addresses)
@@ -1250,6 +1343,145 @@ class SSHTunnelForwarder(object):
             except BaseSSHTunnelForwarderError as e:
                 msg = 'Problem setting SSH Forwarder up: {0}'.format(e.value)
                 self.logger.error(msg)
+        if self.is_active:
+            self._create_reverse_tunnels()
+
+    def _create_reverse_tunnels(self):
+        """
+        Request the reverse tunnels (remote port forwarding) to the gateway
+        """
+        for (bind, target) in self._reverse_binds:
+            try:
+                self._make_reverse_forward(bind, target)
+            except (paramiko.SSHException, socket.error, EOFError) as e:
+                msg = ('Problem setting SSH Forwarder up: could not open '
+                       'reverse tunnel {0} <> {1}: {2}'
+                       .format(address_to_str(bind),
+                               address_to_str(target),
+                               e))
+                self.logger.error(msg)
+
+    @staticmethod
+    def _get_reverse_binds(bind_address, bind_addresses,
+                           target_address, target_addresses):
+        """
+        Return the list of (gateway bind address, local target address)
+        pairs for the requested reverse tunnels
+        """
+        pairs = []
+        for (name, address, addresses) in [
+            ('bind', bind_address, bind_addresses),
+            ('target', target_address, target_addresses),
+        ]:
+            if address and addresses:
+                raise ValueError("You can't use both 'reverse_{0}_address' "
+                                 "and 'reverse_{0}_addresses' arguments. Use "
+                                 "one of them.".format(name))
+            addresses = [address] if address else list(addresses or [])
+            check_addresses(addresses, is_remote=True)
+            pairs.append(addresses)
+        (binds, targets) = pairs
+        if len(binds) != len(targets):
+            raise ValueError('Each reverse bind address needs a target '
+                             'address (reverse_bind_addresses and '
+                             'reverse_target_addresses must have the same '
+                             'number of items)')
+        return list(zip(binds, targets))
+
+    def _make_reverse_forward(self, bind_address, target_address):
+        """
+        Ask the gateway to listen on ``bind_address`` and to forward the
+        connections it accepts there to us
+        """
+        (host, port) = bind_address
+        port = self._transport.request_port_forward(
+            host,
+            port,
+            handler=self._handle_reverse_channel
+        )
+        self._reverse_forwards.append(((host, port), target_address))
+        self.logger.info('Opening reverse tunnel: {0} <> {1}'.format(
+            address_to_str((host, port)),
+            address_to_str(target_address))
+        )
+
+    def _get_reverse_target(self, bind_address):
+        """
+        Return the local target of the reverse tunnel bound to
+        ``bind_address`` on the gateway, ``None`` if there is no such tunnel
+        """
+        forwards = list(self._reverse_forwards)
+        for (bind, target) in forwards:
+            if bind == tuple(bind_address):
+                return target
+        # the gateway may report the address in another form than requested
+        for (bind, target) in forwards:
+            if bind[1] == bind_address[1]:
+                return target
+        return None
+
+    def _handle_reverse_channel(self, channel, origin, bind_address):
+        """
+        Called from the transport thread for each connection accepted by
+        the gateway: serve it in a thread of its own
+        """
+        thread = threading.Thread(
+            target=self._serve_reverse_channel,
+            args=(channel, origin, bind_address),
+            name='Rev-{0}'.format(address_to_str(bind_address[1]))
+        )
+        thread.daemon = self.daemon_forward_servers
+        with self._reverse_lock:
+            self._reverse_threads = [t for t in self._reverse_threads
+                                     if t.is_alive()]
+            self._reverse_threads.append(thread)
+        thread.start()
+
+    def _serve_reverse_channel(self, channel, origin, bind_address):
+        target = self._get_reverse_target(bind_address)
+        if target is None:
+            self.logger.error('No reverse tunnel is bound to {0}'
+                              .format(address_to_str(tuple(bind_address))))
+            channel.close()
+            return
+        try:
+            sock = socket.create_connection(target, TUNNEL_TIMEOUT)
+            sock.settimeout(None)
+        except socket.error as e:
+            self.logger.error(
+                'Could not connect to {0}, the local side of the reverse '
+                'tunnel {1}: {2}'.format(address_to_str(target),
+                                         address_to_str(tuple(bind_address)),
+                                         e)
+            )
+            channel.close()
+            return
+        _ReverseForwardHandler(sock, channel, origin, target, self.logger)
+
+    def _stop_reverse_forwards(self, force=False):
+        """ Ask the gateway to stop listening for the reverse tunnels """
+        for (bind, target) in self._reverse_forwards:
+            self.logger.info('Shutting down reverse tunnel: {0} <> {1}'
+                             .format(address_to_str(bind),
+                                     address_to_str(target)))
+            if not self.is_active:
+                continue
+            try:
+                self._transport.cancel_port_forward(*bind)
+            except (paramiko.SSHException, socket.error, EOFError) as e:
+                self.logger.debug('Could not cancel reverse tunnel {0}: {1}'
+                                  .format(address_to_str(bind), e))
+        self._reverse_forwards = []
+        if not force and not self.daemon_forward_servers:
+            # like the forward servers: wait for the open connections
+            self._join_reverse_threads()
+
+    def _join_reverse_threads(self, timeout=None):
+        with self._reverse_lock:
+            threads = self._reverse_threads
+            self._reverse_threads = []
+        for thread in threads:
+            thread.join(timeout)
 
     @staticmethod
     def _get_binds(bind_address, bind_addresses, is_remote=False):
@@ -1363,6 +1595,7 @@ class SSHTunnelForwarder(object):
                         pass
             self._server_list = []
             self.tunnel_is_up = {}
+            self._reverse_forwards = []
             self._raise(BaseSSHTunnelForwarderError,
                         reason='Could not establish session to SSH gateway')
         for _srv in self._server_list:
@@ -1374,7 +1607,8 @@ class SSHTunnelForwarder(object):
             thread.daemon = self.daemon_forward_servers
             thread.start()
             self._check_tunnel(_srv)
-        self.is_alive = any(self.tunnel_is_up.values())
+        self.is_alive = (any(self.tunnel_is_up.values())
+                         or bool(self._reverse_forwards))
         if not self.is_alive:
             self._raise(HandlerSSHTunnelForwarderError,
                         'An error occurred while opening tunnels.')
@@ -1535,12 +1769,15 @@ class SSHTunnelForwarder(object):
                 except Exception as e:
                     self.logger.error('Unable to unlink socket {0}: {1}'
                                       .format(_srv.local_address, repr(e)))
+        self._stop_reverse_forwards(force=force)
         self.is_alive = False
         if self.is_active:
             self.logger.info('Closing ssh transport')
             self._transport.close()
             self._transport.stop_thread()
             self._reap_proxy_process()
+        # their channels are closed now, so these threads are finishing
+        self._join_reverse_threads(timeout=1.0)
         self.logger.debug('Transport is closed')
 
     def _reap_proxy_process(self, timeout=1.0):
@@ -1624,6 +1861,32 @@ class SSHTunnelForwarder(object):
                     self.tunnel_is_up[_server.local_address])
 
     @property
+    def reverse_bind_addresses(self):
+        """
+        Return a list of (IP, port) pairs the gateway listens on for the
+        reverse tunnels, with the ports chosen by the gateway instead of 0
+        """
+        self._check_is_started()
+        return [bind for (bind, _) in self._reverse_forwards]
+
+    @property
+    def reverse_bind_ports(self):
+        """
+        Return a list containing the ports the gateway listens on for the
+        reverse tunnels
+        """
+        self._check_is_started()
+        return [bind[1] for (bind, _) in self._reverse_forwards]
+
+    @property
+    def reverse_tunnel_bindings(self):
+        """
+        Return a dictionary containing the active reverse tunnels: address
+        the gateway listens on -> local target address
+        """
+        return dict(self._reverse_forwards)
+
+    @property
     def is_active(self):
         """ Return True if the underlying SSH transport is up """
         if (
@@ -1663,6 +1926,8 @@ class SSHTunnelForwarder(object):
                                     'logging level: {12}',
                                     'local binds: {13}',
                                     'remote binds: {14}'])
+        if self._reverse_binds:
+            template += os.linesep + 'reverse binds: {15}'
         return (template.format(
             self.__class__,
             self.ssh_host,
@@ -1680,6 +1945,7 @@ class SSHTunnelForwarder(object):
             logging.getLevelName(self.logger.level),
             self._local_binds,
             self._remote_binds,
+            self._reverse_binds,
         ))
 
     def __repr__(self):
