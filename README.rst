@@ -212,6 +212,34 @@ time.
                 )
                 ssh.exec_command(...)
 
+Example 5
+---------
+
+Telling a network problem from rejected credentials when the session to the
+gateway cannot be established. Both exceptions are subclasses of
+``sshtunnel.BaseSSHTunnelForwarderError``, so existing ``except`` clauses keep
+working.
+
+.. code-block:: python
+
+    import sshtunnel
+
+    for attempt in range(3):
+        try:
+            with sshtunnel.open_tunnel(
+                ('pahaz.urfuclub.ru', 22),
+                ssh_username='pahaz',
+                ssh_password='secret',
+                remote_bind_address=('127.0.0.1', 3306),
+            ) as tunnel:
+                ...  # use tunnel.local_bind_port
+            break
+        except sshtunnel.GatewayConnectionError:
+            continue  # host unreachable, timed out, etc.: try again
+        except sshtunnel.GatewayAuthenticationError:
+            print('Wrong user name, password or key')
+            break
+
 
 CLI usage
 =========

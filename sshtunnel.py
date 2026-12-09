@@ -295,6 +295,23 @@ class HandlerSSHTunnelForwarderError(BaseSSHTunnelForwarderError):
     pass
 
 
+class GatewayConnectionError(BaseSSHTunnelForwarderError):
+    """
+    Raised by :meth:`SSHTunnelForwarder.start` when the SSH gateway cannot be
+    reached: the host name cannot be resolved, the TCP connection fails or
+    times out, or the SSH negotiation fails (for example a host key mismatch)
+    """
+    pass
+
+
+class GatewayAuthenticationError(BaseSSHTunnelForwarderError):
+    """
+    Raised by :meth:`SSHTunnelForwarder.start` when the SSH gateway was
+    reached but rejected all the given keys and the password
+    """
+    pass
+
+
 ########################
 #                      #
 #       Handlers       #
@@ -675,6 +692,12 @@ class SSHTunnelForwarder(object):
             Allow silencing :class:`BaseSSHTunnelForwarderError` or
             :class:`HandlerSSHTunnelForwarderError` exceptions when enabled
 
+            When the session to the gateway cannot be established,
+            :meth:`start` raises :class:`GatewayConnectionError` (gateway
+            not reachable) or :class:`GatewayAuthenticationError`
+            (credentials rejected), both subclasses of
+            :class:`BaseSSHTunnelForwarderError`
+
             Default: ``False``
 
             .. versionadded:: 0.0.8
@@ -935,6 +958,7 @@ class SSHTunnelForwarder(object):
                                             'ssh_private_key',
                                             kwargs)
 
+        self._gateway_error = BaseSSHTunnelForwarderError
         self._raise_fwd_exc = self._process_deprecated(
             None,
             'raise_exception_if_any_forwarder_have_a_problem',
@@ -1232,17 +1256,20 @@ class SSHTunnelForwarder(object):
         Create SSH tunnels on top of a transport to the remote gateway
         """
         if not self.is_active:
+            self._gateway_error = GatewayAuthenticationError
             try:
                 self._connect_to_gateway()
             except socket.gaierror:  # raised by paramiko.Transport
                 msg = 'Could not resolve IP address for {0}, aborting!' \
                     .format(self.ssh_host)
                 self.logger.error(msg)
+                self._gateway_error = GatewayConnectionError
                 return
             except (paramiko.SSHException, socket.error) as e:
                 template = 'Could not connect to gateway {0}:{1} : {2}'
                 msg = template.format(self.ssh_host, self.ssh_port, e.args[0])
                 self.logger.error(msg)
+                self._gateway_error = GatewayConnectionError
                 return
         for (rem, loc) in zip(self._remote_binds, self._local_binds):
             try:
@@ -1363,7 +1390,7 @@ class SSHTunnelForwarder(object):
                         pass
             self._server_list = []
             self.tunnel_is_up = {}
-            self._raise(BaseSSHTunnelForwarderError,
+            self._raise(self._gateway_error,
                         reason='Could not establish session to SSH gateway')
         for _srv in self._server_list:
             thread = threading.Thread(

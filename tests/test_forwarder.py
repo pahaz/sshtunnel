@@ -815,6 +815,85 @@ class SSHClientTest(unittest.TestCase):
         self.assertIn('Could not open connection to gateway',
                       self.sshtunnel_log_messages['error'])
 
+    def test_wrong_auth_raises_gateway_authentication_error(self):
+        """
+        Rejected credentials raise GatewayAuthenticationError, a subclass of
+        BaseSSHTunnelForwarderError (#252)
+        """
+        with self.assertRaises(sshtunnel.GatewayAuthenticationError) as ctx:
+            with self._test_server(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD[::-1],
+                remote_bind_address=(self.eaddr, self.randomize_eport()),
+                logger=self.log,
+            ):
+                pass
+        self.assertIsInstance(ctx.exception,
+                              sshtunnel.BaseSSHTunnelForwarderError)
+        self.assertNotIsInstance(ctx.exception,
+                                 sshtunnel.GatewayConnectionError)
+        self.assertEqual(str(ctx.exception),
+                         'Could not establish session to SSH gateway')
+
+    def test_unreachable_gateway_raises_gateway_connection_error(self):
+        """
+        A gateway port where nothing listens raises GatewayConnectionError
+        (#252)
+        """
+        with self.assertRaises(sshtunnel.GatewayConnectionError) as ctx:
+            with open_tunnel(
+                (self.saddr, self.randomize_eport()),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                remote_bind_address=(self.eaddr, self.eport),
+                ssh_config_file=None,
+                logger=self.log,
+            ):
+                pass
+        self.assertIsInstance(ctx.exception,
+                              sshtunnel.BaseSSHTunnelForwarderError)
+        self.assertNotIsInstance(ctx.exception,
+                                 sshtunnel.GatewayAuthenticationError)
+
+    def test_unresolvable_gateway_raises_gateway_connection_error(self):
+        """
+        A gateway host name that cannot be resolved raises
+        GatewayConnectionError (#252)
+        """
+        with self.assertRaises(sshtunnel.GatewayConnectionError):
+            with open_tunnel(
+                (SSH_USERNAME, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                remote_bind_address=(self.eaddr, self.eport),
+                ssh_config_file=None,
+                logger=self.log,
+            ):
+                pass
+
+    def test_gateway_error_type_with_muted_exceptions(self):
+        """
+        With ``mute_exceptions`` the specific error type is logged instead of
+        being raised (#252)
+        """
+        server = open_tunnel(
+            (self.saddr, self.randomize_eport()),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.eport),
+            ssh_config_file=None,
+            mute_exceptions=True,
+            logger=self.log,
+        )
+        server.start()
+        self.assertFalse(server.is_active)
+        self.assertTrue(any(
+            msg.startswith('GatewayConnectionError(')
+            for msg in self.sshtunnel_log_messages['error']
+        ))
+        server.stop()
+
     def test_failed_start_releases_local_bind_ports(self):
         """
         When the session to the gateway cannot be established, the local
