@@ -815,6 +815,114 @@ class SSHClientTest(unittest.TestCase):
         self.assertIn('Could not open connection to gateway',
                       self.sshtunnel_log_messages['error'])
 
+    def _serve_one_failed_login(self, accepted):
+        """
+        Serve a single ssh connection whose authentication is expected to
+        fail on the client side, then let the client reconnect to the real
+        test server
+        """
+        socks, _ = self.ssockl.accept()
+        accepted.set()
+        ts = paramiko.Transport(socks)
+        ts.add_server_key(paramiko.RSAKey.from_private_key_file(
+            get_test_data_path(PKEY_FILE)
+        ))
+        try:
+            ts.start_server(server=NullServer(allowed_keys=FINGERPRINTS.keys(),
+                                              log=self.log))
+            # wait until the client closes this connection
+            while ts.is_active() and self.is_server_working:
+                ts.join(0.1)
+        except paramiko.SSHException:
+            pass
+        finally:
+            ts.close()
+            socks.close()
+            self.running_threads.remove('failed-login-server')
+
+    def test_unusable_key_does_not_abort_authentication(self):
+        """
+        A key that cannot sign (for example an agent key the agent refuses
+        to sign with) must be skipped, and the remaining methods tried (#224)
+        """
+        class UnsignableKey(paramiko.RSAKey):
+            def sign_ssh_data(self, *args, **kwargs):
+                raise paramiko.SSHException('key cannot be used for signing')
+
+        bad_key = UnsignableKey.from_private_key_file(
+            get_test_data_path(PKEY_FILE)
+        )
+        # the first connection (the key) is served by a throwaway transport,
+        # the second one (the password) by the regular test server
+        accepted = threading.Event()
+        self.is_server_working = True
+        t = threading.Thread(target=self._serve_one_failed_login,
+                             args=(accepted, ),
+                             name='failed-login-server')
+        t.daemon = DAEMON_THREADS
+        self.running_threads.append(t.name)
+        self.threads[t.name] = t
+        t.start()
+
+        def start_server_after_failed_login():
+            accepted.wait(THREADS_TIMEOUT)
+            self.start_echo_and_ssh_server()
+        threading.Thread(target=start_server_after_failed_login).start()
+
+        server = open_tunnel(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            ssh_pkey=bad_key,
+            remote_bind_address=(self.eaddr, self.eport),
+            logger=self.log,
+        )
+        server.start()
+        try:
+            self._check_server_auth()
+            self.assertTrue(server.is_active)
+        finally:
+            server._stop_transport()
+        self.wait_for_thread(t)
+        self.assertTrue(
+            any('key cannot be used for signing' in msg
+                for msg in self.sshtunnel_log_messages['warning']),
+            self.sshtunnel_log_messages['warning']
+        )
+        self.assertTrue(
+            any(msg.startswith('Trying to log in with password')
+                for msg in self.sshtunnel_log_messages['debug'])
+        )
+        self.assertNotIn('Could not open connection to gateway',
+                         self.sshtunnel_log_messages['error'])
+
+    def test_transport_error_with_key_is_not_retried(self):
+        """
+        A failure before authentication (here a host key mismatch) is not
+        key specific: no other key or the password is tried, and the reason
+        is logged as before
+        """
+        other_key = paramiko.RSAKey.generate(2048)
+        with self.assertRaises(sshtunnel.BaseSSHTunnelForwarderError):
+            with self._test_server(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_password=SSH_PASSWORD,
+                ssh_pkey=get_test_data_path(PKEY_FILE),
+                ssh_host_key=other_key,
+                remote_bind_address=(self.eaddr, self.eport),
+                logger=self.log,
+            ):
+                pass
+        self.assertTrue(
+            any('Bad host key from server' in msg
+                for msg in self.sshtunnel_log_messages['error']),
+            self.sshtunnel_log_messages['error']
+        )
+        attempts = [msg for msg in self.sshtunnel_log_messages['debug']
+                    if msg.startswith('Trying to log in with')]
+        self.assertEqual(len(attempts), 1)
+
     def test_failed_start_releases_local_bind_ports(self):
         """
         When the session to the gateway cannot be established, the local

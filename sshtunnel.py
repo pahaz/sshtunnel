@@ -1462,18 +1462,8 @@ class SSHTunnelForwarder(object):
          - As last resort, try with a provided password
         """
         for key in self.ssh_pkeys:
-            self.logger.debug('Trying to log in with key: {0}'
-                              .format(hexlify(key.get_fingerprint())))
-            try:
-                self._transport = self._get_transport()
-                self._transport.connect(hostkey=self.ssh_host_key,
-                                        username=self.ssh_username,
-                                        pkey=key)
-                if self._transport.is_alive:
-                    return
-            except paramiko.AuthenticationException:
-                self.logger.debug('Authentication error')
-                self._stop_transport()
+            if self._connect_to_gateway_with_key(key):
+                return
 
         if self.ssh_password:  # avoid conflict using both pass and pkey
             self.logger.debug('Trying to log in with password: {0}'
@@ -1490,6 +1480,39 @@ class SSHTunnelForwarder(object):
                 self._stop_transport()
 
         self.logger.error('Could not open connection to gateway')
+
+    def _connect_to_gateway_with_key(self, key):
+        """
+        Try to open the connection to the SSH gateway with one private key
+
+        Return ``True`` if the connection is established. Return ``False``
+        if the gateway rejected the key, or if the key cannot be used (for
+        example an agent key the agent refuses to sign with): the remaining
+        keys and the password are then tried, as OpenSSH does (#224).
+        Failures that do not depend on the key (SSH negotiation, host key
+        check...) are raised, as trying the other keys would fail the same.
+        """
+        fingerprint = hexlify(key.get_fingerprint())
+        self.logger.debug('Trying to log in with key: {0}'.format(fingerprint))
+        transport = None
+        try:
+            transport = self._transport = self._get_transport()
+            transport.connect(hostkey=self.ssh_host_key,
+                              username=self.ssh_username,
+                              pkey=key)
+            if transport.is_alive:
+                return True
+        except paramiko.AuthenticationException:
+            self.logger.debug('Authentication error')
+            self._stop_transport()
+        except paramiko.SSHException as e:
+            if transport is None or transport.auth_handler is None:
+                # the failure happened before the authentication started
+                raise
+            self.logger.warning('Could not log in with key {0}: {1}'
+                                .format(fingerprint, e))
+            self._stop_transport()
+        return False
 
     def _serve_forever_wrapper(self, _srv, poll_interval=0.1):
         """
