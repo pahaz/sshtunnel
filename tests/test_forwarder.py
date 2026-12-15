@@ -1438,6 +1438,129 @@ class SSHClientTest(unittest.TestCase):
                 ('127.0.0.1', local_ports[1])
             )
 
+    def _check_echo(self, local_address):
+        message = get_random_string().encode()
+        s = socket.create_connection(local_address)
+        try:
+            s.send(message)
+            self.assertEqual(s.recv(1000), message)
+        finally:
+            s.close()
+
+    def test_add_tunnel_reuses_ssh_session(self):
+        """
+        Test that a tunnel added to a started forwarder works over the
+        existing SSH session (the test SSH server accepts one connection)
+        """
+        unused_remote = (self.eaddr, self.randomize_eport())
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=unused_remote,
+            local_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        ) as server:
+            transport = server._transport
+            local_address = server.add_tunnel(
+                (self.eaddr, self.eport),
+                local_bind_address=('127.0.0.1', 0)
+            )
+            self.assertIs(server._transport, transport)
+            self.assertEqual(len(server.local_bind_ports), 2)
+            self.assertEqual(server.local_bind_addresses[1], local_address)
+            self.assertEqual(
+                server.tunnel_bindings[(self.eaddr, self.eport)],
+                local_address
+            )
+            self._check_echo(local_address)
+        self.assertRaises(socket.error, socket.create_connection,
+                          local_address)
+
+    def test_add_tunnel_default_local_bind_address(self):
+        """
+        Test that an added tunnel listens on a random port by default
+        """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.randomize_eport()),
+            logger=self.log,
+        ) as server:
+            local_host, local_port = server.add_tunnel(
+                (self.eaddr, self.eport)
+            )
+            self.assertEqual(local_host, '0.0.0.0')
+            self.assertNotEqual(local_port, 0)
+            self._check_echo(('127.0.0.1', local_port))
+
+    def test_add_tunnel_before_start(self):
+        """
+        Test that a tunnel added before start() is opened by start()
+        """
+        server = open_tunnel(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.randomize_eport()),
+            local_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        )
+        self.assertIsNone(server.add_tunnel((self.eaddr, self.eport),
+                                            ('127.0.0.1',)))
+        self.start_echo_and_ssh_server()
+        server.start()
+        try:
+            self._check_server_auth()
+            self.assertEqual(len(server.local_bind_ports), 2)
+            local_address = server.tunnel_bindings[(self.eaddr, self.eport)]
+            self.assertEqual(local_address[0], '127.0.0.1')
+            self._check_echo(local_address)
+        finally:
+            server.stop()
+
+    def test_add_tunnel_with_invalid_address_raises_exception(self):
+        """
+        Test that add_tunnel() validates the addresses like the constructor
+        """
+        server = open_tunnel(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.eport),
+            logger=self.log,
+        )
+        with self.assertRaises(ValueError):
+            server.add_tunnel(None)
+        with self.assertRaises(AssertionError):
+            server.add_tunnel((self.eaddr, 'not a port'))
+        with self.assertRaises(AssertionError):
+            server.add_tunnel((self.eaddr, self.eport),
+                              local_bind_address=('127.0.0.1', -1))
+        self.assertEqual(server._remote_binds, [(self.eaddr, self.eport)])
+        self.assertEqual(len(server._local_binds), 1)
+
+    def test_add_tunnel_local_port_in_use_raises_exception(self):
+        """
+        Test that a failed add_tunnel() leaves the running tunnels unchanged
+        """
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=(self.eaddr, self.eport),
+            local_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        ) as server:
+            used_address = server.local_bind_address
+            with self.assertRaises(sshtunnel.BaseSSHTunnelForwarderError):
+                server.add_tunnel((self.eaddr, self.eport),
+                                  local_bind_address=used_address)
+            self.assertEqual(server.local_bind_addresses, [used_address])
+            self.assertEqual(len(server._remote_binds), 1)
+            self._check_echo(used_address)
+
     def check_make_ssh_forward_server_sets_daemon(self, case):
         self.start_echo_and_ssh_server()
         tunnel = sshtunnel.open_tunnel(

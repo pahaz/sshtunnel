@@ -213,6 +213,30 @@ time.
                 ssh.exec_command(...)
 
 
+Example 5
+---------
+
+Adding a tunnel to a started forwarder. The new tunnel uses the existing SSH
+session, so no new connection to the gateway is made. This helps when the
+ports to forward are only known later, for example the data ports of a
+passive FTP session.
+
+.. code-block:: python
+
+    from sshtunnel import SSHTunnelForwarder
+
+    with SSHTunnelForwarder(
+        'pahaz.urfuclub.ru',
+        ssh_username='pahaz',
+        ssh_password='secret',
+        remote_bind_address=('127.0.0.1', 21),
+    ) as server:
+        print(server.local_bind_port)  # FTP control connection
+        # returns the local address, a random port by default
+        local_host, local_port = server.add_tunnel(('127.0.0.1', 50000))
+        print(local_port)  # FTP data connection
+
+
 CLI usage
 =========
 
