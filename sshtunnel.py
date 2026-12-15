@@ -1366,14 +1366,7 @@ class SSHTunnelForwarder(object):
             self._raise(BaseSSHTunnelForwarderError,
                         reason='Could not establish session to SSH gateway')
         for _srv in self._server_list:
-            thread = threading.Thread(
-                target=self._serve_forever_wrapper,
-                args=(_srv, ),
-                name='Srv-{0}'.format(address_to_str(_srv.local_port))
-            )
-            thread.daemon = self.daemon_forward_servers
-            thread.start()
-            self._check_tunnel(_srv)
+            self._start_forward_server(_srv)
         self.is_alive = any(self.tunnel_is_up.values())
         if not self.is_alive:
             self._raise(HandlerSSHTunnelForwarderError,
@@ -1423,6 +1416,66 @@ class SSHTunnelForwarder(object):
         """ Restart connection to the gateway and tunnels """
         self.stop()
         self.start()
+
+    def add_tunnel(self, remote_bind_address, local_bind_address=None):
+        """
+        Add a tunnel to the forwarder, reusing its SSH session
+
+        If the forwarder is already started, the tunnel is opened right away
+        over the existing session to the gateway, so no new SSH connection
+        is made. Otherwise it is opened by :meth:`.start` together with the
+        tunnels given to the constructor. The tunnel is kept on
+        :meth:`.restart`.
+
+        As with several tunnels given to the constructor, use
+        :attr:`.local_bind_addresses` or :attr:`.tunnel_bindings` to get
+        the local addresses: :attr:`.local_bind_port` and the like only
+        work with a single tunnel.
+
+        Arguments:
+            remote_bind_address (tuple):
+                Remote address to forward to, as ``(IP, port)``, the same
+                as the ``remote_bind_address`` argument of the constructor
+
+        Keyword Arguments:
+            local_bind_address (tuple or str):
+                Local address to listen on, as ``(IP, port)``, ``(IP,)``
+                or a UNIX socket path, the same as the
+                ``local_bind_address`` argument of the constructor
+
+                Default: ``('0.0.0.0', 0)`` (random local port)
+
+        Return:
+            tuple or str:
+                The local address the new tunnel listens on, if the
+                forwarder is started; ``None`` otherwise
+
+        Raises:
+            ValueError, AssertionError:
+                if an address is not valid, as in the constructor
+            BaseSSHTunnelForwarderError:
+                if the local address cannot be bound (unless exceptions
+                are muted with ``mute_exceptions``)
+
+        .. versionadded:: 0.5.2
+        """
+        remote_bind = self._get_binds(remote_bind_address, None,
+                                      is_remote=True)[0]
+        local_binds = self._get_binds(local_bind_address, None)
+        local_bind = local_binds[0] if local_binds else ('0.0.0.0', 0)
+        if not (self.is_active and self.is_alive):
+            self._remote_binds.append(remote_bind)
+            self._local_binds.append(local_bind)
+            return None
+        servers_count = len(self._server_list)
+        self._make_ssh_forward_server(remote_bind, local_bind)
+        if len(self._server_list) == servers_count:
+            return None  # the error was logged with mute_exceptions
+        _srv = self._server_list[-1]
+        self._remote_binds.append(remote_bind)
+        self._local_binds.append(local_bind)
+        self._start_forward_server(_srv)
+        return _srv.local_address
 
     @staticmethod
     def _parse_host_key(host_key):
@@ -1490,6 +1543,17 @@ class SSHTunnelForwarder(object):
                 self._stop_transport()
 
         self.logger.error('Could not open connection to gateway')
+
+    def _start_forward_server(self, _srv):
+        """ Serve a forward server in its own thread and check its tunnel """
+        thread = threading.Thread(
+            target=self._serve_forever_wrapper,
+            args=(_srv, ),
+            name='Srv-{0}'.format(address_to_str(_srv.local_port))
+        )
+        thread.daemon = self.daemon_forward_servers
+        thread.start()
+        self._check_tunnel(_srv)
 
     def _serve_forever_wrapper(self, _srv, poll_interval=0.1):
         """
