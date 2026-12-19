@@ -1513,6 +1513,47 @@ class SSHClientTest(unittest.TestCase):
         )
         shutil.rmtree(tmp_dir)
 
+    def test_get_keys_encrypted_key_logs_warning(self):
+        """
+        Test that an encrypted key found in `host_pkey_directories` is
+        skipped with a warning, not an error
+        """
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            encr_pkey = os.path.join(tmp_dir, 'id_rsa')
+            shutil.copy(get_test_data_path(ENCRYPTED_PKEY_FILE), encr_pkey)
+            paramiko.ECDSAKey.generate().write_private_key_file(
+                os.path.join(tmp_dir, 'id_ecdsa')
+            )
+            keys = sshtunnel.SSHTunnelForwarder.get_keys(
+                self.log,
+                host_pkey_directories=[tmp_dir]
+            )
+        finally:
+            shutil.rmtree(tmp_dir)
+        message = 'Password is required for key {0}'.format(encr_pkey)
+        self.assertIn(message, self.sshtunnel_log_messages['warning'])
+        self.assertNotIn(message, self.sshtunnel_log_messages['error'])
+        # the other key is still loaded
+        self.assertEqual(len(keys), 1)
+        self.assertIsInstance(keys[0], paramiko.ECDSAKey)
+
+    def test_encrypted_ssh_pkey_without_password_logs_error(self):
+        """
+        Test that an encrypted `ssh_pkey` given without its password is
+        still logged as an error
+        """
+        encr_pkey = get_test_data_path(ENCRYPTED_PKEY_FILE)
+        with self.assertRaises(ValueError):  # no usable password or key
+            sshtunnel.SSHTunnelForwarder._consolidate_auth(
+                ssh_pkey=encr_pkey,
+                allow_agent=False,
+                host_pkey_directories=[],
+                logger=self.log
+            )
+        self.assertIn('Password is required for key {0}'.format(encr_pkey),
+                      self.sshtunnel_log_messages['error'])
+
 
 class AuxiliaryTest(unittest.TestCase):
     """ Set of tests that do not need the mock SSH server or logger """
