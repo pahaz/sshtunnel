@@ -1124,10 +1124,13 @@ class SSHTunnelForwarder(object):
                 )
                 try:
                     if os.path.isfile(ssh_pkey_expanded):
-                        ssh_pkey = SSHTunnelForwarder.read_private_key_file(
+                        # keys found here are only tried if they can be
+                        # used, so an encrypted one is not an error
+                        ssh_pkey = SSHTunnelForwarder._read_private_key_file(
                             pkey_file=ssh_pkey_expanded,
                             logger=logger,
-                            key_type=paramiko_key_types[keytype]
+                            key_type=paramiko_key_types[keytype],
+                            password_required_loglevel=logging.WARNING
                         )
                         if ssh_pkey:
                             keys.append(ssh_pkey)
@@ -1316,6 +1319,25 @@ class SSHTunnelForwarder(object):
         Return:
             paramiko.Pkey
         """
+        return SSHTunnelForwarder._read_private_key_file(
+            pkey_file,
+            pkey_password=pkey_password,
+            key_type=key_type,
+            logger=logger
+        )
+
+    @staticmethod
+    def _read_private_key_file(pkey_file,
+                               pkey_password=None,
+                               key_type=None,
+                               logger=None,
+                               password_required_loglevel=logging.ERROR):
+        """
+        Implementation of :meth:`read_private_key_file`.
+
+        ``password_required_loglevel`` is the level of the message logged
+        when the key is encrypted and no password is given
+        """
         ssh_pkey = None
         key_types = (paramiko.RSAKey, paramiko.ECDSAKey)
         if hasattr(paramiko, 'DSSKey'):
@@ -1336,8 +1358,9 @@ class SSHTunnelForwarder(object):
                 break
             except paramiko.PasswordRequiredException:
                 if logger:
-                    logger.error('Password is required for key {0}'
-                                 .format(pkey_file))
+                    logger.log(password_required_loglevel,
+                               'Password is required for key {0}'
+                               .format(pkey_file))
                 break
             except paramiko.SSHException:
                 if logger:

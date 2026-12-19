@@ -37,6 +37,7 @@ CHANGELOG
     + Reap the ``ProxyCommand`` process when the tunnel is stopped, so it does not stay as a defunct process (`#294`_)
     + Accept ``ssh_host_key`` as a "known hosts" line, as documented, in addition to a ``PKey`` (`#229`_)
     + Tests use ``unittest.mock`` on Python 3; the ``mock`` package is only needed on Python 2.7 (`#259`_, `#282`_, `#310`_)
+    + Log ``Password is required for key`` as a warning instead of an error for encrypted keys found in ``host_pkey_directories`` (by default ``~/.ssh``): such keys are skipped and the connection uses the other keys (`#225`_, `#286`_). An encrypted ``ssh_pkey`` given without its password is still logged as an error
 
 - v.0.5.1 (`V0idk`_, `Bruno Inec`_, `alex3d`_, `visch`_, `bmos`_, `lglines`_, `mweinelt`_)
     + Remove the potential deadlock that is associated with threading.Lock (`#231`_)
@@ -214,6 +215,7 @@ CHANGELOG
 .. _#201: https://github.com/pahaz/sshtunnel/issues/201
 .. _#211: https://github.com/pahaz/sshtunnel/issues/211
 .. _#219: https://github.com/pahaz/sshtunnel/issues/219
+.. _#225: https://github.com/pahaz/sshtunnel/issues/225
 .. _#229: https://github.com/pahaz/sshtunnel/issues/229
 .. _#233: https://github.com/pahaz/sshtunnel/issues/233
 .. _#234: https://github.com/pahaz/sshtunnel/pull/234
@@ -227,5 +229,6 @@ CHANGELOG
 .. _#301: https://github.com/pahaz/sshtunnel/pull/301
 .. _#259: https://github.com/pahaz/sshtunnel/issues/259
 .. _#282: https://github.com/pahaz/sshtunnel/pull/282
+.. _#286: https://github.com/pahaz/sshtunnel/pull/286
 .. _#310: https://github.com/pahaz/sshtunnel/pull/310
 .. _detail: https://github.com/pahaz/sshtunnel/commit/64af238b799b0e0057c4f9b386cda247e0006da9#diff-76bc1662a114401c2954deb92b740081R127
