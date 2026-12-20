@@ -1367,6 +1367,86 @@ class SSHClientTest(unittest.TestCase):
         self.assertIn('Password is required for key {0}'.format(encr_pkey),
                       self.sshtunnel_log_messages['error'])
 
+    @contextmanager
+    def _encrypted_host_pkey_directory(self):
+        """
+        Yield a directory with the encrypted test key stored as ``id_rsa``
+        """
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            shutil.copy(get_test_data_path(ENCRYPTED_PKEY_FILE),
+                        os.path.join(tmp_dir, 'id_rsa'))
+            yield tmp_dir
+        finally:
+            shutil.rmtree(tmp_dir)
+
+    def test_get_keys_decrypts_host_pkeys(self):
+        """
+        Test that `get_keys` decrypts the encrypted keys found in
+        `host_pkey_directories` with `ssh_pkey_password`
+        """
+        expected = paramiko.RSAKey.from_private_key_file(
+            get_test_data_path(PKEY_FILE)
+        )
+        with self._encrypted_host_pkey_directory() as tmp_dir:
+            keys = sshtunnel.SSHTunnelForwarder.get_keys(
+                self.log,
+                host_pkey_directories=[tmp_dir],
+                ssh_pkey_password='sshtunnel'
+            )
+            self.assertEqual(keys, [expected])
+            # without the password (or with a wrong one) the key is skipped
+            self.assertEqual(sshtunnel.SSHTunnelForwarder.get_keys(
+                self.log,
+                host_pkey_directories=[tmp_dir]
+            ), [])
+            self.assertEqual(sshtunnel.SSHTunnelForwarder.get_keys(
+                self.log,
+                host_pkey_directories=[tmp_dir],
+                ssh_pkey_password='bad password'
+            ), [])
+
+    def test_consolidate_auth_decrypts_host_pkeys(self):
+        """
+        Test that `ssh_private_key_password` is used for the encrypted keys
+        found in `host_pkey_directories`, but `ssh_password` is not
+        """
+        expected = paramiko.RSAKey.from_private_key_file(
+            get_test_data_path(PKEY_FILE)
+        )
+        with self._encrypted_host_pkey_directory() as tmp_dir:
+            _, keys = sshtunnel.SSHTunnelForwarder._consolidate_auth(
+                ssh_pkey_password='sshtunnel',
+                allow_agent=False,
+                host_pkey_directories=[tmp_dir],
+                logger=self.log
+            )
+            self.assertEqual(keys, [expected])
+            # the login password is not tried as a key passphrase
+            _, keys = sshtunnel.SSHTunnelForwarder._consolidate_auth(
+                ssh_password='sshtunnel',
+                allow_agent=False,
+                host_pkey_directories=[tmp_dir],
+                logger=self.log
+            )
+            self.assertEqual(keys, [])
+
+    def test_connect_with_encrypted_host_pkey(self):
+        """
+        Test connecting with an encrypted key found in
+        `host_pkey_directories`, given only its password
+        """
+        with self._encrypted_host_pkey_directory() as tmp_dir:
+            with self._test_server(
+                (self.saddr, self.sport),
+                ssh_username=SSH_USERNAME,
+                ssh_private_key_password='sshtunnel',
+                host_pkey_directories=[tmp_dir],
+                remote_bind_address=(self.eaddr, self.eport),
+                logger=self.log,
+            ) as server:
+                self.assertTrue(server.is_active)
+
     @unittest.skipIf(os.name != 'posix',
                      reason="UNIX sockets not supported on this platform")
     def test_unix_domains(self):

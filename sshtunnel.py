@@ -573,7 +573,13 @@ class SSHTunnelForwarder(object):
             (:class:`paramiko.pkey.PKey`)
 
         ssh_private_key_password (str):
-            Password for an encrypted ``ssh_pkey``
+            Password for an encrypted ``ssh_pkey``.
+
+            It is also used to decrypt the encrypted keys found in
+            ``host_pkey_directories`` (by default ``~/.ssh``), so a
+            passphrase-protected default key can be used without passing
+            it as ``ssh_pkey``. Keys that cannot be decrypted with it are
+            skipped, as before.
 
             .. note::
                 Avoid coding secret password directly in the code, since this
@@ -1101,6 +1107,13 @@ class SSHTunnelForwarder(object):
 
                 Default: False
 
+            ssh_pkey_password (Optional[str]):
+                Password used to decrypt the encrypted keys found in
+                ``host_pkey_directories``. Keys that cannot be decrypted
+                with it are skipped
+
+                Default: None
+
         Return:
             list
         """
@@ -1173,7 +1186,7 @@ class SSHTunnelForwarder(object):
             logger=logger,
             host_pkey_directories=host_pkey_directories,
             allow_agent=allow_agent,
-            ssh_pkey_password=ssh_pkey_password or ssh_password,
+            ssh_pkey_password=ssh_pkey_password
         )
 
         if isinstance(ssh_pkey, path_types):
@@ -1341,7 +1354,6 @@ class SSHTunnelForwarder(object):
                 if logger:
                     logger.error('Password is required for key {0}'
                                  .format(pkey_file))
-                raise
                 break
             except paramiko.SSHException:
                 if logger:
