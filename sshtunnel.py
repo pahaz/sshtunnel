@@ -573,7 +573,13 @@ class SSHTunnelForwarder(object):
             (:class:`paramiko.pkey.PKey`)
 
         ssh_private_key_password (str):
-            Password for an encrypted ``ssh_pkey``
+            Password for an encrypted ``ssh_pkey``.
+
+            It is also used to decrypt the encrypted keys found in
+            ``host_pkey_directories`` (by default ``~/.ssh``), so a
+            passphrase-protected default key can be used without passing
+            it as ``ssh_pkey``. Keys that cannot be decrypted with it are
+            skipped, as before.
 
             .. note::
                 Avoid coding secret password directly in the code, since this
@@ -1080,7 +1086,8 @@ class SSHTunnelForwarder(object):
 
     @staticmethod
     def get_keys(  # noqa: C901
-        logger=None, host_pkey_directories=None, allow_agent=False
+        logger=None, host_pkey_directories=None, allow_agent=False,
+        ssh_pkey_password=None
     ):
         """
         Load public keys from any available SSH agent or local
@@ -1099,6 +1106,13 @@ class SSHTunnelForwarder(object):
                 Whether or not load keys from agent
 
                 Default: False
+
+            ssh_pkey_password (Optional[str]):
+                Password used to decrypt the encrypted keys found in
+                ``host_pkey_directories``. Keys that cannot be decrypted
+                with it are skipped
+
+                Default: None
 
         Return:
             list
@@ -1126,6 +1140,7 @@ class SSHTunnelForwarder(object):
                     if os.path.isfile(ssh_pkey_expanded):
                         ssh_pkey = SSHTunnelForwarder.read_private_key_file(
                             pkey_file=ssh_pkey_expanded,
+                            pkey_password=ssh_pkey_password,
                             logger=logger,
                             key_type=paramiko_key_types[keytype]
                         )
@@ -1170,7 +1185,8 @@ class SSHTunnelForwarder(object):
         ssh_loaded_pkeys = SSHTunnelForwarder.get_keys(
             logger=logger,
             host_pkey_directories=host_pkey_directories,
-            allow_agent=allow_agent
+            allow_agent=allow_agent,
+            ssh_pkey_password=ssh_pkey_password
         )
 
         if isinstance(ssh_pkey, path_types):
