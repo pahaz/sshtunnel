@@ -1381,6 +1381,80 @@ class SSHClientTest(unittest.TestCase):
         ) as server:
             self.assertEqual(server.local_bind_address, TEST_UNIX_SOCKET)
 
+    def _record_channel_requests(self):
+        """ Keep the CHANNEL_OPEN messages sent by any transport """
+        requests = []
+        send_user_message = paramiko.Transport._send_user_message
+
+        def record(transport, message):
+            data = message.asbytes()
+            if data[:1] == paramiko.common.cMSG_CHANNEL_OPEN:
+                requests.append(paramiko.Message(data[1:]))
+            send_user_message(transport, message)
+
+        patcher = mock.patch.object(paramiko.Transport,
+                                    '_send_user_message',
+                                    record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return requests
+
+    def test_remote_unix_socket(self):
+        """ Test use of a UNIX domain socket as remote bind """
+        requests = self._record_channel_requests()
+        remote_socket = '/remote/only/service.sock'
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_address=remote_socket,
+            local_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        ) as server:
+            self.assertEqual(server.tunnel_bindings,
+                             {remote_socket: server.local_bind_address})
+            self.assertIsNone(server._server_list[0].remote_host)
+            self.assertIsNone(server._server_list[0].remote_port)
+            message = get_random_string().encode()
+            s = socket.create_connection(server.local_bind_address)
+            try:
+                s.send(message)
+                self.assertEqual(s.recv(1000), message)
+            finally:
+                s.close()
+
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(request.get_text(), 'direct-streamlocal@openssh.com')
+        for _ in range(3):  # channel id, window size, max. packet size
+            request.get_int()
+        self.assertEqual(request.get_text(), remote_socket)
+        self.assertEqual(request.get_text(), '')
+        self.assertEqual(request.get_int(), 0)
+        self.assertEqual(request.get_remainder(), b'')
+
+    def test_remote_unix_socket_and_tcp(self):
+        """ TCP remote binds work next to a remote UNIX domain socket """
+        requests = self._record_channel_requests()
+        with self._test_server(
+            (self.saddr, self.sport),
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            remote_bind_addresses=['/remote/only/service.sock',
+                                   (self.eaddr, self.eport)],
+            logger=self.log,
+        ) as server:
+            port = server.tunnel_bindings[(self.eaddr, self.eport)][1]
+            message = get_random_string().encode()
+            s = socket.create_connection(('127.0.0.1', port))
+            try:
+                s.send(message)
+                self.assertEqual(s.recv(1000), message)
+            finally:
+                s.close()
+
+        self.assertEqual([r.get_text() for r in requests], ['direct-tcpip'])
+
     @unittest.skipIf(sys.version_info < (2, 7),
                      reason="Cannot intercept logging messages in py26")
     def test_tracing_logging(self):
@@ -1603,6 +1677,18 @@ class AuxiliaryTest(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             sshtunnel._bindlist(':')
 
+    def test_parse_arguments_unix_sockets(self):
+        """ Test that the CLI accepts UNIX domain sockets in -R and -L """
+        parser = sshtunnel._parse_arguments(
+            ['10.10.10.10',
+             '-R', '/tmp/remote.sock', '10.0.0.1:8080',
+             '-L', ':8081', '/tmp/local.sock']
+        )
+        self.assertListEqual(parser['remote_bind_addresses'],
+                             ['/tmp/remote.sock', ('10.0.0.1', 8080)])
+        self.assertListEqual(parser['local_bind_addresses'],
+                             [('', 8081), '/tmp/local.sock'])
+
     def test_raise_fwd_ext(self):
         """ Test that we can silence the exceptions on sshtunnel creation """
         server = open_tunnel(
@@ -1743,10 +1829,16 @@ class AuxiliaryTest(unittest.TestCase):
                         ('10.0.0.1', 10001)]
         if os.name == 'posix':  # UNIX sockets supported by the platform
             address_list.append('/tmp/unix-socket')
-            # UNIX sockets not supported on remote addresses
-            with self.assertRaises(AssertionError):
-                sshtunnel.check_addresses(address_list, is_remote=True)
         self.assertIsNone(sshtunnel.check_addresses(address_list))
+        # the path of a remote UNIX socket is not checked locally
+        self.assertIsNone(sshtunnel.check_addresses(
+            address_list + ['/not/a/local/directory/socket'],
+            is_remote=True
+        ))
+        # but it has to be absolute
+        for address in ('10.0.0.1', 'relative/socket', ''):
+            with self.assertRaises(AssertionError):
+                sshtunnel.check_addresses([address], is_remote=True)
         with self.assertRaises(ValueError):
             sshtunnel.check_address('this is not valid')
         with self.assertRaises(ValueError):
