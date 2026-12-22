@@ -212,6 +212,32 @@ time.
                 )
                 ssh.exec_command(...)
 
+Example 5
+---------
+
+Connecting to a service that listens on a UNIX domain socket of the SSH server
+(OpenSSH >= 6.7), like ``ssh -L 9999:/var/run/postgresql/.s.PGSQL.5432``:
+
+.. code-block:: python
+
+    from sshtunnel import open_tunnel
+
+    with open_tunnel(
+        ('remote_server', 22),
+        ssh_username="user",
+        ssh_password="secret",
+        remote_bind_address='/var/run/postgresql/.s.PGSQL.5432',
+        local_bind_address=('127.0.0.1', 9999)
+    ) as server:
+        # connect to PostgreSQL through 127.0.0.1:9999
+        print(server.local_bind_port)
+
+Or using the CLI:
+
+.. code-block:: console
+
+    (bash)$ python -m sshtunnel -U user -P secret -L 127.0.0.1:9999 -R /var/run/postgresql/.s.PGSQL.5432 remote_server
+
 
 CLI usage
 =========
@@ -244,6 +270,8 @@ CLI usage
                             Remote bind address sequence: ip_1:port_1 ip_2:port_2 ... ip_n:port_n
                             Equivalent to ssh -Lxxxx:IP_ADDRESS:PORT
                             If port is omitted, defaults to 22.
+                            Elements may also be UNIX domain sockets on the SSH server:
+                            /tmp/foo.sock /tmp/bar.sock ... /tmp/baz.sock
                             Example: -R 10.10.10.10: 10.10.10.10:5900
       -L [IP:PORT ...], --local_bind_address [IP:PORT ...]
                             Local bind address sequence: ip_1:port_1 ip_2:port_2 ... ip_n:port_n

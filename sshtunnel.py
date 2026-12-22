@@ -142,10 +142,11 @@ def check_addresses(address_list, is_remote=False):
             .. note::
                 when supported by the platform, one or more of the elements in
                 the list can be of type ``str``, representing a valid UNIX
-                domain socket
+                domain socket. A remote UNIX domain socket must be an absolute
+                path and does not depend on the local platform
 
         is_remote (boolean):
-            Whether or not the address list
+            Whether or not the address list contains remote addresses
     Raises:
         AssertionError:
             raised when ``address_list`` contains an invalid element
@@ -157,12 +158,15 @@ def check_addresses(address_list, is_remote=False):
         >>> check_addresses([('127.0.0.1', 22), ('127.0.0.1', 2222)])
     """
     assert all(isinstance(x, (tuple, string_types)) for x in address_list)
-    if (is_remote and any(isinstance(x, string_types) for x in address_list)):
-        raise AssertionError('UNIX domain sockets not allowed for remote'
-                             'addresses')
-
     for address in address_list:
-        check_address(address)
+        if is_remote and isinstance(address, string_types):
+            # the path belongs to the remote host, it can't be checked here
+            if not address.startswith('/'):
+                raise AssertionError('Remote address must be a tuple or the '
+                                     'absolute path of a UNIX domain socket '
+                                     '({0})'.format(address))
+        else:
+            check_address(address)
 
 
 def create_logger(logger=None,
@@ -302,6 +306,38 @@ class HandlerSSHTunnelForwarderError(BaseSSHTunnelForwarderError):
 ########################
 
 
+class _StreamLocalTransport(paramiko.Transport):
+    """
+    Transport able to open channels to UNIX domain sockets of the SSH server
+
+    paramiko does not know the ``direct-streamlocal@openssh.com`` channel type
+    (see section 2.4 of OpenSSH's PROTOCOL file), so ``open_channel()`` sends
+    the request without the fields that are specific to it. Add them here.
+    """
+
+    def __init__(self, *args, **kwargs):
+        # tunnels open their channels from different threads
+        self._streamlocal = threading.local()
+        super(_StreamLocalTransport, self).__init__(*args, **kwargs)
+
+    def open_streamlocal_channel(self, socket_path, timeout=None):
+        self._streamlocal.path = socket_path
+        try:
+            return self.open_channel(kind='direct-streamlocal@openssh.com',
+                                     timeout=timeout)
+        finally:
+            self._streamlocal.path = None
+
+    def _send_user_message(self, data):
+        socket_path = getattr(self._streamlocal, 'path', None)
+        if socket_path is not None:
+            self._streamlocal.path = None  # only for the channel request
+            data.add_string(socket_path)
+            data.add_string('')  # reserved
+            data.add_int(0)  # reserved
+        super(_StreamLocalTransport, self)._send_user_message(data)
+
+
 class _ForwardHandler(socketserver.BaseRequestHandler):
     """ Base handler for tunnel connections """
     remote_address = None
@@ -346,22 +382,30 @@ class _ForwardHandler(socketserver.BaseRequestHandler):
                     )
                 self.request.sendall(data)
 
+    def _open_channel(self):
+        if isinstance(self.remote_address, string_types):
+            return self.ssh_transport.open_streamlocal_channel(
+                self.remote_address,
+                timeout=TUNNEL_TIMEOUT
+            )
+        src_address = self.request.getpeername()
+        if not isinstance(src_address, tuple):
+            src_address = ('dummy', 12345)
+        return self.ssh_transport.open_channel(
+            kind='direct-tcpip',
+            dest_addr=self.remote_address,
+            src_addr=src_address,
+            timeout=TUNNEL_TIMEOUT
+        )
+
     def handle(self):
         uid = generate_random_string(5)
         self.info = '#{0} <-- {1}'.format(
             uid, self.client_address
             or self.server.local_address
         )
-        src_address = self.request.getpeername()
-        if not isinstance(src_address, tuple):
-            src_address = ('dummy', 12345)
         try:
-            chan = self.ssh_transport.open_channel(
-                kind='direct-tcpip',
-                dest_addr=self.remote_address,
-                src_addr=src_address,
-                timeout=TUNNEL_TIMEOUT
-            )
+            chan = self._open_channel()
         except Exception as e:  # pragma: no cover
             msg_tupe = 'ssh ' if isinstance(e, paramiko.SSHException) else ''
             exc_msg = 'open new channel {0}error: {1}'.format(msg_tupe, e)
@@ -433,10 +477,14 @@ class _ForwardServer(socketserver.TCPServer):  # Not Threading
 
     @property
     def remote_host(self):
+        if isinstance(self.remote_address, string_types):
+            return None
         return self.RequestHandlerClass.remote_address[0]
 
     @property
     def remote_port(self):
+        if isinstance(self.remote_address, string_types):
+            return None
         return self.RequestHandlerClass.remote_address[1]
 
 
@@ -478,10 +526,14 @@ class _StreamForwardServer(_StreamServer):
 
     @property
     def remote_host(self):
+        if isinstance(self.remote_address, string_types):
+            return None
         return self.RequestHandlerClass.remote_address[0]
 
     @property
     def remote_port(self):
+        if isinstance(self.remote_address, string_types):
+            return None
         return self.RequestHandlerClass.remote_address[1]
 
 
@@ -627,9 +679,17 @@ class SSHTunnelForwarder(object):
 
             .. versionadded:: 0.0.4
 
-        remote_bind_address (tuple):
+        remote_bind_address (tuple or str):
             Remote tuple in the format (``str``, ``int``) representing the
             IP and port of the remote side of the tunnel.
+
+            It may also be a ``str`` with the absolute path of a UNIX domain
+            socket on ``REMOTE GATEWAY``, i.e. ``'/var/run/docker.sock'``
+            (the SSH server must support it, as OpenSSH >= 6.7 does)
+
+            .. versionchanged:: 0.5.2
+                Added the ability to use a UNIX domain socket as remote bind
+                address
 
         remote_bind_addresses (list[tuple]):
             In case more than one tunnel is established at once, a list
@@ -1211,7 +1271,10 @@ class SSHTunnelForwarder(object):
         if isinstance(_socket, socket.socket):
             _socket.settimeout(SSH_TIMEOUT)
             _socket.connect((self.ssh_host, self.ssh_port))
-        transport = paramiko.Transport(_socket)
+        if any(isinstance(x, string_types) for x in self._remote_binds):
+            transport = _StreamLocalTransport(_socket)
+        else:
+            transport = paramiko.Transport(_socket)
         sock = transport.sock
         if isinstance(sock, socket.socket):
             sock.settimeout(SSH_TIMEOUT)
@@ -1805,6 +1868,13 @@ def _bindlist(input_str):
         raise argparse.ArgumentTypeError("Both IP:PORT can't be missing!")
 
 
+def _bindlist_or_socket(input_str):
+    """ Same as :func:`_bindlist` but an absolute path is returned unchanged,
+        as it represents a UNIX domain socket
+    """
+    return input_str if input_str.startswith('/') else _bindlist(input_str)
+
+
 def _parse_arguments(args=None):
     """
     Parse arguments directly passed from CLI
@@ -1847,7 +1917,7 @@ def _parse_arguments(args=None):
 
     parser.add_argument(
         '-R', '--remote_bind_address',
-        type=_bindlist,
+        type=_bindlist_or_socket,
         nargs='+',
         default=[],
         metavar='IP:PORT',
@@ -1857,12 +1927,14 @@ def _parse_arguments(args=None):
              'ip_1:port_1 ip_2:port_2 ... ip_n:port_n\n'
              'Equivalent to ssh -Lxxxx:IP_ADDRESS:PORT\n'
              'If port is omitted, defaults to 22.\n'
+             'Elements may also be UNIX domain sockets on the SSH server:\n'
+             '/tmp/foo.sock /tmp/bar.sock ... /tmp/baz.sock\n'
              'Example: -R 10.10.10.10: 10.10.10.10:5900'
     )
 
     parser.add_argument(
         '-L', '--local_bind_address',
-        type=_bindlist,
+        type=_bindlist_or_socket,
         nargs='*',
         dest='local_bind_addresses',
         metavar='IP:PORT',
