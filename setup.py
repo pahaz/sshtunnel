@@ -98,6 +98,10 @@ setup(
     # this:
     py_modules=["sshtunnel"],
 
+    # Type information for type checkers (PEP 561). A single-file module can
+    # not contain a py.typed marker, so it goes in a stub-only package.
+    packages=['sshtunnel-stubs'],
+
     # List run-time dependencies here.  These will be installed by pip when
     # your project is installed. For an analysis of "install_requires" vs pip's
     # requirements files see:
@@ -128,6 +132,7 @@ setup(
     # have to be included in MANIFEST.in as well.
     package_data={
         'tests': ['testrsa.key'],
+        'sshtunnel-stubs': ['*.pyi'],
     },
 
     # To provide executable scripts, use entry points in preference to the
