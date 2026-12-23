@@ -56,6 +56,26 @@ jobs:
       - name: Check CLI help
         run: bashtest README.rst
 
+  typing:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          python -m pip install -r tests/requirements-typing.txt
+      # out of the root folder, to check the installed package
+      - name: Check usage of the public API with mypy
+        working-directory: tests/typecheck
+        run: python -m mypy --strict usage.py
+      - name: Check that the type stubs match sshtunnel.py
+        working-directory: tests/typecheck
+        run: python -m mypy.stubtest sshtunnel --allowlist stubtest-allowlist.txt
+
   docs:
     runs-on: ubuntu-22.04
     steps:

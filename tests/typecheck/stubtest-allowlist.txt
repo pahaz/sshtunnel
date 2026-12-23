@@ -1,0 +1,4 @@
+# Python 2/3 compatibility helpers, not part of the public API
+sshtunnel.input_
+sshtunnel.path_types
+sshtunnel.string_types
