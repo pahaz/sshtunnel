@@ -30,11 +30,13 @@ import paramiko
 if sys.version_info[0] < 3:  # pragma: no cover
     import Queue as queue
     import SocketServer as socketserver
+    from pipes import quote
     string_types = basestring,  # noqa
     input_ = raw_input  # noqa
 else:  # pragma: no cover
     import queue
     import socketserver
+    from shlex import quote
     string_types = str
     input_ = input
 
@@ -1200,6 +1202,7 @@ class SSHTunnelForwarder(object):
     def _get_transport(self):
         """ Return the SSH transport to the remote gateway """
         if self.ssh_proxy:
+            self._renew_proxy_command()
             if isinstance(self.ssh_proxy, paramiko.proxy.ProxyCommand):
                 proxy_repr = repr(self.ssh_proxy.cmd[1])
             else:
@@ -1347,10 +1350,19 @@ class SSHTunnelForwarder(object):
         return ssh_pkey
 
     def start(self):
-        """ Start the SSH tunnels """
+        """
+        Start the SSH tunnels
+
+        If the tunnels were started but the SSH session was closed since then
+        (:attr:`.is_active` is False), connect to the gateway again like
+        :meth:`.restart` does.
+        """
         if self.is_alive:
-            self.logger.warning('Already started!')
-            return
+            if self.is_active:
+                self.logger.warning('Already started!')
+                return
+            self.logger.warning('SSH session was closed, reconnecting')
+            self.stop()
         self._create_tunnels()
         if not self.is_active:
             # the servers were never started, so only release their sockets
@@ -1542,6 +1554,26 @@ class SSHTunnelForwarder(object):
             self._transport.stop_thread()
             self._reap_proxy_process()
         self.logger.debug('Transport is closed')
+
+    def _renew_proxy_command(self):
+        """
+        Run the ProxyCommand again if a previous transport already used it: its
+        process ends with that transport, so it can not serve another one
+        """
+        old_proxy = self.ssh_proxy
+        old_transport = getattr(self, '_transport', None)
+        if (
+            old_transport is None
+            or old_transport.sock is not old_proxy
+            or not isinstance(old_proxy, paramiko.proxy.ProxyCommand)
+        ):
+            return
+        if old_proxy.process.poll() is None:
+            old_proxy.close()
+            self._reap_proxy_process()
+        self.ssh_proxy = paramiko.proxy.ProxyCommand(
+            ' '.join(quote(arg) for arg in old_proxy.cmd)
+        )
 
     def _reap_proxy_process(self, timeout=1.0):
         """

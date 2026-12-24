@@ -22,6 +22,7 @@ import paramiko
 import sshtunnel
 import shutil
 import tempfile
+import time
 
 if sys.version_info[0] == 2:
     from cStringIO import StringIO
@@ -102,6 +103,30 @@ TEST_UNIX_SOCKET = get_test_data_path('test_socket')
 
 sshtunnel.TRACE = True
 sshtunnel.SSH_TIMEOUT = 1.0
+
+
+def make_proxy_command(host, port):
+    """ ProxyCommand which connects stdin/stdout to host:port, like netcat """
+    bridge = (
+        'import socket, sys, threading\n'
+        's = socket.create_connection(({0!r}, {1}))\n'
+        'def pump():\n'
+        '    while True:\n'
+        '        data = s.recv(4096)\n'
+        '        if not data:\n'
+        '            break\n'
+        '        sys.stdout.buffer.write(data)\n'
+        '        sys.stdout.buffer.flush()\n'
+        'threading.Thread(target=pump, daemon=True).start()\n'
+        'while True:\n'
+        '    data = sys.stdin.buffer.read1(4096)\n'
+        '    if not data:\n'
+        '        break\n'
+        '    s.sendall(data)\n'
+    ).format(host, port)
+    return paramiko.proxy.ProxyCommand(
+        '{0} -c "{1}"'.format(sys.executable, bridge)
+    )
 
 
 # TESTS
@@ -1133,26 +1158,7 @@ class SSHClientTest(unittest.TestCase):
                          reason="Needs /proc to find zombie processes")
     def test_stop_reaps_proxy_command_process(self):
         """ Test that stop() does not leave a defunct ProxyCommand process """
-        bridge = (
-            'import socket, sys, threading\n'
-            's = socket.create_connection(({0!r}, {1}))\n'
-            'def pump():\n'
-            '    while True:\n'
-            '        data = s.recv(4096)\n'
-            '        if not data:\n'
-            '            break\n'
-            '        sys.stdout.buffer.write(data)\n'
-            '        sys.stdout.buffer.flush()\n'
-            'threading.Thread(target=pump, daemon=True).start()\n'
-            'while True:\n'
-            '    data = sys.stdin.buffer.read1(4096)\n'
-            '    if not data:\n'
-            '        break\n'
-            '    s.sendall(data)\n'
-        ).format(self.saddr, self.sport)
-        proxycmd = paramiko.proxy.ProxyCommand(
-            '{0} -c "{1}"'.format(sys.executable, bridge)
-        )
+        proxycmd = make_proxy_command(self.saddr, self.sport)
         pid = proxycmd.process.pid
         with self._test_server(
             self.saddr,
@@ -1512,6 +1518,163 @@ class SSHClientTest(unittest.TestCase):
                 for msg in self.sshtunnel_log_messages['info'])
         )
         shutil.rmtree(tmp_dir)
+
+
+class ReconnectTest(unittest.TestCase):
+    """
+    Tests against a gateway which accepts more than one SSH connection and
+    echoes everything sent through a tunnel
+    """
+
+    def setUp(self):
+        self.log = logging.getLogger('sshtunnel.reconnect')
+        self.log.setLevel('DEBUG')
+        self.log_handler = MockLoggingHandler(level='DEBUG')
+        self.log.addHandler(self.log_handler)
+        self.addCleanup(self.log.removeHandler, self.log_handler)
+        self.transports = []
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen(5)
+        self.listener.settimeout(0.1)
+        self.address = self.listener.getsockname()
+        self.stopped = threading.Event()
+        self.gateway = threading.Thread(target=self._run_gateway)
+        self.gateway.daemon = True
+        self.gateway.start()
+        self.addCleanup(self._stop_gateway)
+
+    def _stop_gateway(self):
+        self.stopped.set()
+        self.gateway.join(THREADS_TIMEOUT)
+        self.listener.close()
+        for transport in self.transports:
+            transport.close()
+
+    def _run_gateway(self):
+        host_key = paramiko.RSAKey.from_private_key_file(
+            get_test_data_path(PKEY_FILE)
+        )
+        while not self.stopped.is_set():
+            try:
+                sock, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            transport = paramiko.Transport(sock)
+            transport.add_server_key(host_key)
+            self.transports.append(transport)
+            transport.start_server(
+                threading.Event(),  # do not wait for the negotiation
+                NullServer(allowed_keys=['ssh-rsa'], log=self.log)
+            )
+            echo = threading.Thread(target=self._echo, args=(transport, ))
+            echo.daemon = True
+            echo.start()
+
+    def _echo(self, transport):
+        while transport.is_active() and not self.stopped.is_set():
+            channel = transport.accept(0.1)
+            if channel is not None:
+                channel.settimeout(THREADS_TIMEOUT)
+                channel.sendall(channel.recv(1000))
+                channel.close()
+
+    def _make_tunnel(self, **kwargs):
+        options = dict(
+            ssh_username=SSH_USERNAME,
+            ssh_password=SSH_PASSWORD,
+            ssh_config_file=None,
+            allow_agent=False,
+            host_pkey_directories=[],
+            remote_bind_address=('10.0.0.1', 80),
+            local_bind_address=('127.0.0.1', 0),
+            logger=self.log,
+        )
+        options.update(kwargs)
+        tunnel = sshtunnel.SSHTunnelForwarder(self.address, **options)
+        self.addCleanup(tunnel.stop)
+        return tunnel
+
+    def _drop_session(self, tunnel):
+        """ Close the last SSH session on the gateway side """
+        self.transports[-1].close()
+        deadline = time.time() + THREADS_TIMEOUT
+        while tunnel.is_active and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(tunnel.is_active)
+
+    def assert_tunnel_works(self, tunnel):
+        message = get_random_string().encode()
+        client = socket.create_connection(tunnel.local_bind_address,
+                                          THREADS_TIMEOUT)
+        try:
+            client.sendall(message)
+            self.assertEqual(client.recv(1000), message)
+        finally:
+            client.close()
+
+    def test_start_reconnects_closed_session(self):
+        """ Test that start() connects again after the session was closed """
+        tunnel = self._make_tunnel()
+        tunnel.start()
+        self.assert_tunnel_works(tunnel)
+        self._drop_session(tunnel)
+        tunnel.start()
+        self.assertTrue(tunnel.is_active)
+        self.assert_tunnel_works(tunnel)
+        self.assertEqual(len(self.transports), 2)
+        self.assertNotIn('Already started!',
+                         self.log_handler.messages['warning'])
+
+    def test_start_keeps_active_session(self):
+        """ Test that start() does not reconnect an active session """
+        tunnel = self._make_tunnel()
+        tunnel.start()
+        address = tunnel.local_bind_address
+        tunnel.start()
+        self.assertEqual(tunnel.local_bind_address, address)
+        self.assertEqual(len(self.transports), 1)
+        self.assertIn('Already started!',
+                      self.log_handler.messages['warning'])
+
+    def test_start_reuses_fixed_local_port(self):
+        """ Test that a fixed local port is bound again on reconnection """
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        address = sock.getsockname()
+        sock.close()
+        tunnel = self._make_tunnel(local_bind_address=address)
+        tunnel.start()
+        self._drop_session(tunnel)
+        tunnel.start()
+        self.assertEqual(tunnel.local_bind_address, address)
+        self.assert_tunnel_works(tunnel)
+
+    @unittest.skipIf(sys.version_info < (3, ) or os.name == 'nt',
+                     reason="ProxyCommand needs select() on pipes")
+    def test_restart_with_proxy_command(self):
+        """ Test that restart() runs the ProxyCommand again """
+        proxycmd = make_proxy_command(*self.address)
+        tunnel = self._make_tunnel(ssh_proxy=proxycmd)
+        tunnel.start()
+        self.assert_tunnel_works(tunnel)
+        tunnel.restart()
+        self.assert_tunnel_works(tunnel)
+        self.assertIsNot(tunnel.ssh_proxy, proxycmd)
+        self.assertEqual(tunnel.ssh_proxy.cmd, proxycmd.cmd)
+        self.assertIsNotNone(proxycmd.process.poll())
+
+    @unittest.skipIf(sys.version_info < (3, ) or os.name == 'nt',
+                     reason="ProxyCommand needs select() on pipes")
+    def test_several_credentials_with_proxy_command(self):
+        """ Test that the next credentials are tried via a ProxyCommand """
+        tunnel = self._make_tunnel(
+            ssh_pkey=paramiko.RSAKey.generate(2048),  # not accepted
+            ssh_proxy=make_proxy_command(*self.address),
+        )
+        tunnel.start()
+        self.assert_tunnel_works(tunnel)
+        self.assertEqual(len(self.transports), 2)
 
 
 class AuxiliaryTest(unittest.TestCase):
