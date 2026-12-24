@@ -451,7 +451,13 @@ class SSHClientTest(unittest.TestCase):
                 self.log.debug('{0} connection closed.'.format(info))
 
     def randomize_eport(self):
-        return random.randint(49152, 65535)
+        """ Return a random port which is not in use """
+        sock = socket.socket()
+        try:
+            sock.bind(('', 0))
+            return sock.getsockname()[1]
+        finally:
+            sock.close()
 
     def test_echo_server(self):
         with self._test_server(
